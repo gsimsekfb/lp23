@@ -1,0 +1,242 @@
+# LP-0023 LEZ Program Registry — Implementation Plan
+
+> Spec: [LP-0023 - LEZ Program Registry [OPEN] - Logos.md](./LP-0023%20-%20LEZ%20Program%20Registry%20%5BOPEN%5D%20-%20Logos.md)
+> Guiding rule: **simple and minimal**. Build only what a success criterion asks for; anything else waits until after MVP.
+
+---
+
+## 0. Research summary (what the stack looks like today, Dec 2026)
+
+| Topic | Finding | Impact on design |
+|---|---|---|
+| LEZ version | `logos-execution-zone` tags up to **v0.4.1**. v0.4 uses an **actor model**: an actor is `(account, program)`. Each account holds one state blob per program. A handler can only read/write **its own actor's** state. | Every registry record is the state of one actor. Cross-actor work goes through `SyncMessage`. |
+| SPEL | `logos-co/spel` v0.8.x is now **client tooling only** (`generate-idl`, `deploy`, `send`, `inspect`, `program-info --verify`, `program-id`, `pda`). The `#[lez_program]` macros are retired. Programs are written against `lee_core` (`actor_entrypoint!`). IDL format is **v2**, generated from a `*_core` crate. | Program = plain `lee_core` guest + `registry_core` crate. IDL is made with `spel generate-idl`. Deploy with `spel deploy`. |
+| Program identity | Program ID = **program-loader header account** (not the ImageID). The loader only creates a header when the **header account signs** (`CreateHeader` checks `is_authorized()`). Header state `{image_id, first_segment, immutable}` is public and readable through `getAccountView((program, loader))`. | **Deployer = holder of the header key.** A deployer entry is one whose root call is signed by the program ID account. Clients read the true ImageID from chain. |
+| Authorization | `input.is_authorized() && input.from.is_none()` means "the owner started this." PDAs: `AccountId::for_public_pda(program, seed)`. Only the owning program can grant a PDA seed. `from_own_program()` authenticates internal hops. | 2-hop pattern: signer's own registry actor → entry PDA (seed grant). |
+| Time | The clock is readable only through a reply round-trip. A **validity window** (`Response::timestamp_window(a..b)`) is cheaper and needs no reply. | Client passes `registered_at_ms` (read from the clock account). Program stores it and sets window `[ts, ts+10min)`. Result: timestamps are chain-enforced. |
+| Reads | No "list accounts by program" RPC. Reads use `getAccount` / `getAccountView` on the sequencer or indexer. | Enumeration needs on-chain **slot PDAs**. Lookup is a deterministic address read, with no indexer. |
+| Limits | No cap on actor state size, but cycles grow with bytes (cycle_bench: 4 KiB write ≈ 41k cycles, 64 KiB ≈ 549k). Tx gas cap is 10M cycles. | Keep entries small (bounded strings, about 1 KiB max). Never keep a growing list in one actor. |
+| Reproducible builds | Guests are built with `cargo risczero build` in Docker. The ImageID depends on the **pinned `RISC0_DOCKER_CONTAINER_TAG`** (e.g. `r0.1.91.1`), the manifest path and `CARGO_TARGET_DIR`. `spel program-info --verify <bin>` compares a local build with the chain. | Build config = `{docker_tag, workspace-relative manifest path, bin name}`. Verify = rebuild + compare ImageID with the on-chain header. |
+| Logos Core module | Use `logos-module-builder` `mkLogosModule` with the `universal` interface (C++ impl class). Pattern from `lez-programs/modules/token`: Rust `*_ffi` cdylib + C++ module that depends on `lez_core` (v0.8.1, wallet + `send_generic_public_transaction`, `get_account_public`). | Module = thin C++ over a Rust `registry_ffi`. Signing and reads reuse `lez_core`. IDL bytes come through `storage_module`. |
+| Logos Storage | `storage_module` (v3.2.0): `uploadInit/Chunk/Finalize` → CID, `downloadChunks`, `exists`. Standalone node is `logos-storage-nim` (REST API). | IDL and source tarball stored by CID. The CLI and SDK talk to a local storage node's REST API. The module uses `storage_module`. |
+| Catalog | Fork `logos-modules-release-base`, add the module as a submodule, run "Release all modules". Publish the `logos-repo.json` URL. | Small, mechanical task. |
+| Prior art | Two public LP-0023 attempts target **v0.2.5/v0.3** (instruction model), not v0.4. Both independently landed on the same model: header key = deployer, deterministic entry PDAs, and count + slot enumeration. | Confirms the approach. We target v0.4 actors natively. |
+
+> [!NOTE]
+> Open items to confirm in Stage 0: the testnet 0.4 sequencer endpoint (wallet default is `https://testnet.lez.logos.co`), the Logos Storage REST paths, and whether a testnet faucet is available (`logos-co/lez-faucet`).
+
+---
+
+## 1. Design decisions (required by spec, "Design Choices Left to the Submitter")
+
+### 1.1 On-chain layout (minimal)
+
+All addresses can be derived on the client. No indexer is needed for lookup or enumeration.
+
+| Actor | Address | State |
+|---|---|---|
+| Deployer entry | `pda(REG, H("dep" ‖ program_id))` | `Entry` |
+| Third-party entry | `pda(REG, H("tp" ‖ program_id ‖ author))` | `Entry` |
+| Slot *n* | `pda(REG, H("slot" ‖ n))` | `entry_address` (32 B) |
+
+`Entry` (Borsh, all strings length-capped, target ≤ ~1 KiB):
+`program_id, author, kind(Deployer|ThirdParty), name≤64, version≤32, author_name≤64, description≤280, tags≤5×24, idl_cid, idl_sha256[32], code_cid, source_url≤200 (optional git), commit≤64, build{docker_tag, manifest_path, bin_name}, claimed_image_id[32], registered_at_ms, updated_at_ms, slot`.
+
+### 1.2 Messages (one `Message` enum, append-only)
+
+| Message | Root actor (signed) | Effect |
+|---|---|---|
+| `Register{program_id, slot, ts, fields…}` | `(signer, REG)` | Hop 1 checks `is_authorized && from==None`. If `signer == program_id`, kind = **Deployer**, else **ThirdParty**. Hop 1 sends `Create` to the entry PDA (seed grant), which must be empty. That hop sends `SetSlot` to slot PDA `slot`, which must be empty. Window `[ts, ts+10m)`. |
+| `Update{program_id, ts, version, description, idl_cid, idl_sha256, code/source fields}` | `(signer, REG)` | Same entry address as Register. Entry checks `from == (author, REG)`. |
+| *(post-MVP)* `TransferAuthorship` | both parties sign | Optional in spec, so it is skipped for MVP. |
+
+- **Unauthorised deployer entry is impossible by construction:** a deployer entry can only be written by a root call on `(program_id, REG)`, and that needs the header key's signature. The demo sends `Register` to `(P, REG)` without P's key and gets "Refused in simulation" or a revert.
+- **Clients tell entry kinds apart without trust:** an entry at the `"dep"` PDA for P can only have been created by P's key. The SDK also checks that P has a loader header (shown as "not a deployed program" otherwise). Header programs owned by a PDA (factory or multisig deploys) are out of scope and documented.
+- **Slots without a counter:** the client picks the first empty slot. The program only checks that the slot is empty. Races revert and the client retries. Enumeration reads slots 0..first-empty. Griefing a far slot only hides the griefer's own entry until honest registrations reach it.
+
+### 1.3 What lives where
+- **On-chain:** metadata, pointers (CIDs), hashes, commit, build config, timestamps. No content.
+- **Logos Storage:** the IDL JSON (`idl_cid`, integrity checked with `idl_sha256`) and a **source tarball** (`git archive <commit>`, `code_cid`).
+- **Source hosting = both.** The Storage tarball is the canonical code pointer, so there is no liveness dependency on GitHub. An optional `source_url` plus `commit` is kept for humans and for a fallback rebuild.
+
+### 1.4 Source verification
+- `lez-registry verify <program_id>` fetches the source (Storage CID, falling back to git+commit). It then runs `cargo risczero build` with the pinned `docker_tag` and **network disabled**, computes the ImageID, and compares it with the **on-chain header `image_id`** (not with `claimed_image_id`). A match writes `~/.config/lez-registry/verified.json` keyed by `(program_id, image_id)`, so a later upgrade invalidates it automatically.
+- Mutable programs are flagged ("verified for current code; program is upgradeable").
+- The `build.rs` provenance attack (Accretion) is limited by rebuilding from the exact tarball inside the pinned container with no network. The remaining risk is documented.
+
+### 1.5 Trusted-signer overlay
+- **MVP: none.** Verification is local only. This keeps the system free of centralised trust roots.
+- **Post-MVP (optional):** on-chain attestations plus a **user-editable** trusted list in local config.
+
+### 1.6 Discovery and search
+- Lookup = 1 address read. List = read slots, then entries (batched). Search by name, author or tag happens client-side over the list, with a local cache keyed by slot count. This is enough for hundreds or thousands of entries. A self-hostable indexer only comes post-MVP, if scale demands it.
+
+---
+
+## 2. Repository layout (single repo, MIT + Apache-2.0)
+
+```
+lez-registry/
+  programs/registry/core/      # registry_core: Message, Entry, limits, PDA seeds (shared by guest/SDK)
+  programs/registry/methods/   # lee_core guest (actor_entrypoint!) + unit tests
+  crates/sdk/                  # Rust SDK: addresses, read/list/search, IDL fetch, tx builders, verify
+  crates/cli/                  # `lez-registry` binary (uses sdk + LEZ wallet crate, pinned v0.4.1)
+  crates/ffi/                  # registry_ffi C ABI (cbindgen) for the module
+  modules/registry_module/     # mkLogosModule, universal C++ module (deps: lez_core, storage_module)
+  idl/registry.json            # spel generate-idl output (committed)
+  scripts/                     # build-guest.sh (pinned docker), demo.sh, deploy.sh, localnet.sh
+  tests/e2e/                   # against standalone sequencer
+  docs/  DESIGN.md CYCLES.md SDK.md
+  DEPLOYMENTS.md README.md LICENSE-MIT LICENSE-APACHE
+```
+
+---
+
+## 3. MVP stages
+
+### Stage 0: Spikes and environment (≈3–4 days)
+- [ ] 0.1 Install toolchain: Rust (pinned), `rzup`/`cargo-risczero`, Docker, Nix, `spel` (v0.8.x), LEZ `wallet` at **v0.4.1**.
+- [ ] 0.2 Run the local standalone sequencer (`sequencer_service setup && start`) and a wallet with a funded account.
+- [ ] 0.3 Hello-world actor guest: build with a pinned docker tag, `spel deploy`, `spel send`, `spel inspect`. Check that `spel program-info --verify` matches a rebuild on a second machine or in CI (**reproducibility check**).
+- [ ] 0.4 Spike the **2-hop PDA write** (signer actor → PDA with seed grant) and `timestamp_window`. Measure cycles.
+- [ ] 0.5 Run a local `logos-storage-nim` node. Upload and download via REST and record the exact endpoints.
+- [ ] 0.6 Confirm the testnet 0.4 sequencer URL and how to get faucet funds.
+- [ ] 0.7 Re-read the spec and update this plan if a spike breaks an assumption.
+
+**Done when:** a toy program deploys, writes a PDA via 2 hops on localnet, and a rebuild reproduces its ImageID.
+**Manual test:** `spel program-info <addr> --verify target/guest/hello.bin` prints a match.
+
+### Stage 1: Registry program (≈1 week)
+- [ ] 1.1 `registry_core`: `Message`, `Entry`, `Kind`, limits, seed helpers (`dep_seed`, `tp_seed`, `slot_seed`), errors.
+- [ ] 1.2 Guest handler: `Register`, `Update`, internal `Create`/`SetSlot`/`Apply` hops. Auth checks: `is_authorized && from==None` at the root, `from_own_program` plus the expected sender inside. Length validation. Validity window.
+- [ ] 1.3 Unit tests (host, `RISC0_DEV_MODE=1`): deployer vs third-party, unauthorised deployer refused, non-author update refused, duplicate refused, occupied slot refused, oversize fields refused.
+- [ ] 1.4 `spel generate-idl programs/registry/core` → `idl/registry.json`. Add a CI check that the committed IDL equals the regenerated one.
+- [ ] 1.5 `scripts/build-guest.sh` (pinned docker tag, deterministic `CARGO_TARGET_DIR`).
+
+**Done when:** all unit tests pass and the guest builds reproducibly.
+**Manual test:** deploy to localnet, then use `spel send` to register and `spel inspect` to read the entry PDA.
+
+### Stage 2: SDK (Rust) (≈1 week)
+- [ ] 2.1 Address derivation and RPC reads (`getAccountView`) for entries, slots and the loader header (ImageID, immutable).
+- [ ] 2.2 `resolve(program_id) -> {deployer_entry?, header, idl: Available(json) | Unavailable(reason)}`. **Graceful degradation:** a missing CID, a fetch error, a hash mismatch or a parse failure gives `Unavailable` and the metadata still returns.
+- [ ] 2.3 `list()` (slot scan + batch read), `search(name|author|tag)`, and `third_party_entries(program_id)` (filter of the list).
+- [ ] 2.4 Storage client trait: `LogosStorageRest` (default) plus `LocalDir` (tests only). `publish_idl` and `publish_source(commit)` return CID and sha256.
+- [ ] 2.5 Tx builders: `register(...)`, `update(...)`. The builder fills the access list (root, entry PDA, slot PDA), picks the first empty slot, reads clock → `ts`, and retries once on a slot race.
+- [ ] 2.6 `verify(program_id)`: fetch source → docker build (no network) → ImageID → compare with the header → write the local verified store.
+- [ ] 2.7 No telemetry. The only network targets are the configured sequencer and storage node (stated in the README).
+
+**Done when:** SDK integration tests pass against localnet.
+**Manual test:** `cargo run --example resolve -- <program_id>` prints metadata, and IDL "unavailable" when the storage node is stopped.
+
+### Stage 3: CLI (≈3–4 days)
+- [ ] 3.1 `lez-registry register --program <id> --name … --version … --idl idl.json --source . --commit <sha> --build-tag r0.1.91.1 --manifest … --bin … [--signer <acct>] --fee-payer <acct>`. Uploads the IDL and source tarball, then submits.
+- [ ] 3.2 `update`, `get <program_id>`, `list`, `search <q> [--author]`, `verify <program_id>`, `verified` (show local marks), `stats --by-month` (adoption evidence).
+- [ ] 3.3 Clear exit codes (0 ok / 2 refused or no-op / 1 error), `--json` output, and config via env (`LEE_WALLET_HOME_DIR`, `LEZ_SEQUENCER_URL`, `LOGOS_STORAGE_URL`).
+
+**Done when:** every success-criterion verb works from the CLI on localnet.
+**Manual test:** the full "register → get → update → search → verify" flow by hand. Then try `register` with `--signer` ≠ program header using deployer mode and confirm it is refused.
+
+### Stage 4: Logos Core module + catalog (≈1 week)
+- [ ] 4.1 `crates/ffi` (`registry_ffi`): encode messages, decode entries, derive addresses, parse the IDL. cbindgen header.
+- [ ] 4.2 `modules/registry_module` (`type: core`, `interface: universal`, deps `lez_core`, `storage_module`). API (every method returns JSON `{status, error, …}`): `resolve`, `getEntry`, `list`, `search`, `fetchIdl`, `register`, `update`, `programInfo`.
+- [ ] 4.3 Module tests (`tests.mockCLibs`) and `nix build .#lgx-portable` on Linux and macOS.
+- [ ] 4.4 Fork `logos-modules-release-base`, add the module, release, and record the `logos-repo.json` URL. Install via `lgpd`/package-manager UI.
+
+**Done when:** the module installs from our catalog into Basecamp/`logoscore` and `resolve` works against testnet.
+**Manual test:** `logoscore … call lez_registry_module resolve <program_id>`.
+
+### Stage 5: Tests, CI, cycles, docs (≈4–5 days)
+- [ ] 5.1 `tests/e2e`: start the standalone sequencer and a storage node (or `LocalDir` if a storage node cannot run in CI; document it), deploy the registry, self-register, and run the full lifecycle including the unauthorised-deployer rejection and the IDL-unavailable path.
+- [ ] 5.2 GitHub Actions: fmt/clippy, unit tests, IDL drift check, reproducible guest build (ImageID equals the committed one), e2e, module nix build. Green on `main`.
+- [ ] 5.3 `docs/CYCLES.md`: cycle counts for `Register` (deployer and third-party) and `Update`, using the cycle_bench method (`SessionInfo::cycles()` per transition), plus fee from receipts.
+- [ ] 5.4 README: setup, deployed program ID, CLI walkthrough, module walkthrough, disclosed network deps, design decisions (§1). `docs/SDK.md`: **worked example of program ID → metadata + IDL**.
+- [ ] 5.5 `scripts/demo.sh`: works from a clean clone without changes (evaluators run it).
+
+**Done when:** CI is green and `demo.sh` passes on a fresh Linux VM and a Mac.
+
+### Stage 6: Testnet 0.4 launch = MVP release (≈2–3 days)
+- [ ] 6.1 Deploy the registry to testnet 0.4 (decide on immutable vs upgradeable; recommend **upgradeable until submission, then `spel finalize`**). Record it in `DEPLOYMENTS.md`.
+- [ ] 6.2 **Register the registry in itself** (deployer entry, IDL + source on Storage, verified build).
+- [ ] 6.3 Tag `v0.1.0`, publish the catalog release, and announce it. **Start the 2-month adoption clock as early as possible.**
+
+**MVP exit criteria:** every Functionality, Usability, Reliability, Performance and Supportability box in the spec is checked, except the adoption metrics.
+
+---
+
+## 4. Post-MVP stages
+
+### Stage 7: Adoption tooling (make registering and integrating very easy) (≈1–2 weeks, overlaps Stage 8)
+- [ ] 7.1 `lez-registry init-entry`: reads `spel.toml` and git, prefills fields, prints the exact register command.
+- [ ] 7.2 Reusable **GitHub Action** `lez-registry-action`: on release, build reproducibly, upload the IDL and source, then register or update. Optional, opt-in.
+- [ ] 7.3 **Starter UI module template** (`ui_qml`) that calls `lez_registry_module.resolve` and renders name, author, verified state and IDL messages. Lets third parties integrate in under an hour.
+- [ ] 7.4 Reference "Registry Browser" UI module (ours; it does not count toward the 5, but serves as a demo and for screenshots).
+- [ ] 7.5 Help register the public example programs (lez-programs token/amm/ata, whisper-wall, multisig, RLN, payment-streams) by sending **PRs to their authors** so they register them themselves (third-party authorship counts).
+
+### Stage 8: Adoption campaign and evidence (≥ 2 months, starts right after Stage 6)
+- [ ] 8.1 Monthly targets: **≥ 10 new registrations each month**, aiming for 50 entries from ≥ 20 independent authors and **≥ 20 with verified source**. Track with `lez-registry stats --by-month --verified`.
+- [ ] 8.2 Integrations: approach wallet (LP-0021/0022 teams), explorer and dev-tool builders. Provide the template and pairing help. Target **5 independent UI modules** with real commit histories.
+- [ ] 8.3 Community: Discord dev channel posts, X threads with screenshots, office hours. Collect **20 Discord + 20 X testimonials**, including macOS users.
+- [ ] 8.4 Evidence log in `docs/ADOPTION.md`: entry list per month, verified subset, integration repo links, testimonial links.
+
+### Stage 9: Optional hardening (only if time or feedback calls for it)
+- [ ] 9.1 `TransferAuthorship` (both parties sign) for third-party entries.
+- [ ] 9.2 Attestations (`Attest{entry, image_id, verdict}`) plus a **user-configurable** trusted-verifier list, inspectable and overridable.
+- [ ] 9.3 Windows and Android module builds (recommended platforms).
+- [ ] 9.4 Optional self-hostable indexer/cache (only if list scans get slow).
+- [ ] 9.5 Registry events (`getEvents`) for live-updating UIs.
+
+### Stage 10: Submission
+- [ ] 10.1 FURPS self-assessment (solution template `LP-0000.md`), evidence links, deployed program ID, IDL, `logos-repo.json` URL.
+- [ ] 10.2 Dry-run the evaluator flow: clean clone → `demo.sh`. Rebuild 3 random verified entries.
+- [ ] 10.3 Submit (max 3 submissions, at most 1 per week).
+
+---
+
+## 5. Timeline (rough)
+
+| Weeks | Stage |
+|---|---|
+| 1 | 0 Spikes |
+| 2–3 | 1 Program, 2 SDK |
+| 4 | 3 CLI, 4 Module (start) |
+| 5 | 4 Module (finish), 5 CI/docs |
+| 6 | 6 Testnet launch (**MVP**) |
+| 6 → 14+ | 7 Tooling, 8 Adoption (≥ 2 full months), 9 as needed |
+| ~15 | 10 Submit |
+
+---
+
+## 6. Risks and mitigations
+
+| Risk | Mitigation |
+|---|---|
+| Testnet 0.4 endpoint or faucet not available yet | Build on localnet with v0.4.1. Deploy script is ready to run once the endpoint is confirmed (Stage 0.6). |
+| ImageID not reproducible across machines | Pin docker tag, toolchain and `CARGO_TARGET_DIR`. CI rebuild check (Stage 1.5/5.2). |
+| LEZ/SPEL API churn (v0.4.x) | Pin `v0.4.1` everywhere. Keep `registry_core` thin. Spec allows a follow-up prize for breaking changes. |
+| Slot race under concurrent registrations | Simulation catches most. SDK retries with the next slot. |
+| Storage node unreachable | IDL shown as "unavailable", metadata still displayed (spec Reliability). |
+| Adoption is the real bottleneck (5 apps, 20 authors, 2 months) | Launch the MVP early (week 6). Invest in Stage 7 tooling. Use PRs to existing program authors. |
+
+---
+
+## 7. Spec coverage checklist
+
+| Criterion | Where |
+|---|---|
+| On-chain registry, LEZ program, published IDL (SPEL) | Stage 1 (`spel generate-idl`) |
+| Register with name/version/author/description/IDL ptr/code ptr/timestamp, no centralised indexer | §1.1–1.2, Stage 1–2 |
+| Deployer vs third-party, unauthorised attempt rejected in demo | §1.2, Stage 1.3, 5.1, 5.5 |
+| Update only by author; transfer optional | Stage 1.2; transfer → 9.1 |
+| IDL on Logos Storage | Stage 2.4 |
+| Discovery: by ID, enumerate, search name/author | §1.6, Stage 2.3, 3.2 |
+| Source pointer + commit + build config; local verify | §1.4, Stage 2.6, 3.2 |
+| Testnet 0.4 end-to-end | Stage 6 |
+| SDK + CLI | Stage 2, 3 |
+| Graceful IDL degradation | Stage 2.2 |
+| No mandatory third-party services; no analytics | Stage 2.7 |
+| Cycle counts for register/update | Stage 5.3 |
+| Module via `mkLogosModule`, catalog release | Stage 4 |
+| Registry registered in itself | Stage 6.2 |
+| E2E vs real sequencer in CI, green | Stage 5.1–5.2 |
+| README + SDK worked example | Stage 5.4 |
+| Adoption metrics | Stage 7–8 |
