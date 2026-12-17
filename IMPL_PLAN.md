@@ -23,7 +23,15 @@
 | Prior art | Two public LP-0023 attempts target **v0.2.5/v0.3** (instruction model), not v0.4. Both independently landed on the same model: header key = deployer, deterministic entry PDAs, and count + slot enumeration. | Confirms the approach. We target v0.4 actors natively. |
 
 > [!NOTE]
-> Open items to confirm in Stage 0: the testnet 0.4 sequencer endpoint (wallet default is `https://testnet.lez.logos.co`), the Logos Storage REST paths, and whether a testnet faucet is available (`logos-co/lez-faucet`).
+> **Stage 0 findings (verified Dec 2026):**
+> - **Toolchain:** Rust `1.98.1`, `cargo-risczero` `3.1.0`, `RISC0_DOCKER_CONTAINER_TAG=r0.1.91.1`, LEZ `v0.4.1`, `spel` `v0.8.1`, Docker `29.1.3` (Nix deferred to Stage 4).
+> - **SPEL on v0.4 actors:** `spel generate-idl`, `deploy`, `send`, `inspect`, `program-info --verify`, `program-id`, and `pda` all work on LEZ v0.4 actor programs (only `spel-client-gen` is parked). Note: `spel deploy` / `spel send` take raw 32-byte base58 account IDs (not wallet labels), and `Vec<u8>` CLI args are comma-separated bytes. `wallet` initializes non-interactively when `LEE_WALLET_PASSWORD=""`.
+> - **Reproducible Docker build:** Uncached rebuild of the spike guest from a clean copy produced identical `ImageID` (`9067b13b...`) and `sha256` (`4be64f5c...`), matching `spel program-info --verify` on chain.
+> - **2-hop PDA & timestamps:** `SyncMessage::with_pda_seeds([seed])` admits the public PDA and sets `input.is_authorized() == true`. Duplicate PDA writes fail in simulation (exit `2`). `Timestamp` is `u64` Unix epoch **milliseconds**; an expired `try_timestamp_window(ts..ts+600_000)` reverted on block inclusion (exit `2`).
+> - **Spike cycle counts (`SessionInfo::cycles()`):** Hop 1 (`WritePda`) = `13,585` cycles (1 seg), Hop 2 (`Store`) = `12,075` cycles (1 seg), total `25,660` (matches localnet execution gas).
+> - **Logos Storage (`logosstorage/logos-storage-nim:latest`, rev `8f4d970`):** Standalone Docker start needs `storage --api-bindaddr=0.0.0.0 --api-port=8080 --nat=extip:127.0.0.1` (`--api-*` flags are hidden in `conf.nim`). Verified `POST /api/storage/v1/data`, `GET /api/storage/v1/data`, `GET /api/storage/v1/data/{cid}`, and `GET /api/storage/v1/data/{cid}/network/stream` byte-for-byte. Upstream marks REST as test/debug/upload while Logos Core modules use `storage_module` — matching our `StorageClient` trait + `storage_module` split.
+> - **Testnet 0.4 & faucet:** `https://testnet.lez.logos.co` (zone `52a0e231...`) passed LEZ `v0.4.1` `wallet check-health` at block `18710`. `lez-faucet` `claimd` (`https://rog-devbox.tail957e2.ts.net:8443/healthz`) is reachable (`sequencer: "ok"`) but currently reports `hot_balance: "0"` — use localnet for development and check faucet funding before Stage 6.
+> - **Stage 1 starting note:** An initial scaffold already exists at `lez-registry/programs/registry/core/`; review/align it with `#[cfg_attr(feature = "idl", spel_attrs::...)]` and `spel init` guest layout in Stage 1.
 
 ---
 
@@ -95,16 +103,16 @@ lez-registry/
 ## 3. MVP stages
 
 ### Stage 0: Spikes and environment (≈3–4 days)
-- [ ] 0.1 Install toolchain: Rust (pinned), `rzup`/`cargo-risczero`, Docker, Nix, `spel` (v0.8.x), LEZ `wallet` at **v0.4.1**.
-- [ ] 0.2 Run the local standalone sequencer (`sequencer_service setup && start`) and a wallet with a funded account.
-- [ ] 0.3 Hello-world actor guest: build with a pinned docker tag, `spel deploy`, `spel send`, `spel inspect`. Check that `spel program-info --verify` matches a rebuild on a second machine or in CI (**reproducibility check**).
-- [ ] 0.4 Spike the **2-hop PDA write** (signer actor → PDA with seed grant) and `timestamp_window`. Measure cycles.
-- [ ] 0.5 Run a local `logos-storage-nim` node. Upload and download via REST and record the exact endpoints.
-- [ ] 0.6 Confirm the testnet 0.4 sequencer URL and how to get faucet funds.
-- [ ] 0.7 Re-read the spec and update this plan if a spike breaks an assumption.
+- [x] 0.1 Install toolchain: Rust (`1.98.1`), `rzup`/`cargo-risczero` (`3.1.0`), Docker (`29.1.3`), `spel` (`v0.8.1`), LEZ `wallet` & standalone `sequencer_service` (**v0.4.1**). *(Nix deferred to Stage 4.)*
+- [x] 0.2 Run the local standalone sequencer (`sequencer_service setup && start` at `http://127.0.0.1:3040`) and a wallet (`LEE_WALLET_HOME_DIR=~/lp23-deps/localnet/wallet_home`) with funded genesis accounts (`acct1`, `acct2`).
+- [x] 0.3 Hello-world/spike actor guest: built with pinned `RISC0_DOCKER_CONTAINER_TAG=r0.1.91.1`, deployed with `spel deploy`, tested `spel send` and `spel inspect`. Confirmed uncached clean-copy rebuild matches `ImageID` and `sha256` and passes `spel program-info --verify`.
+- [x] 0.4 Spiked **2-hop PDA write** (`with_pda_seeds`) and `try_timestamp_window`, confirmed duplicate PDA & expired window refusals (exit `2`), and measured cycles (`13,585` + `12,075` = `25,660` cycles, 1 seg each).
+- [x] 0.5 Ran local `logosstorage/logos-storage-nim:latest` container and verified REST `POST /api/storage/v1/data`, `GET /api/storage/v1/data/{cid}`, and `GET /api/storage/v1/data/{cid}/network/stream` byte-for-byte.
+- [x] 0.6 Confirmed `https://testnet.lez.logos.co` passes LEZ `v0.4.1` `wallet check-health` and checked `logos-co/lez-faucet` `claimd` status (`hot_balance: "0"`).
+- [x] 0.7 Re-read the spec and updated this plan with Stage 0 findings.
 
-**Done when:** a toy program deploys, writes a PDA via 2 hops on localnet, and a rebuild reproduces its ImageID.
-**Manual test:** `spel program-info <addr> --verify target/guest/hello.bin` prints a match.
+**Done when:** a toy program deploys, writes a PDA via 2 hops on localnet, and a rebuild reproduces its ImageID. ✅
+**Manual test:** `spel program-info <addr> --verify target/guest/riscv32im-risc0-zkvm-elf/docker/spike_stage0.bin` prints a match. ✅
 
 ### Stage 1: Registry program (≈1 week)
 - [ ] 1.1 `registry_core`: `Message`, `Entry`, `Kind`, limits, seed helpers (`dep_seed`, `tp_seed`, `slot_seed`), errors.
