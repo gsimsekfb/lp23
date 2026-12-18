@@ -1,0 +1,355 @@
+{
+  "version": "2",
+  "name": "registry",
+  "messages": [
+    {
+      "name": "Register",
+      "tag": 0,
+      "docs": "Register a deployed program (deployer entry if signer == program_id, else third-party).",
+      "fields": [
+        {
+          "name": "program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "slot",
+          "type": "u64"
+        },
+        {
+          "name": "ts",
+          "type": "u64"
+        },
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        },
+        {
+          "name": "author_name",
+          "type": "string"
+        },
+        {
+          "name": "description",
+          "type": "string"
+        },
+        {
+          "name": "tags",
+          "type": {
+            "vec": "string"
+          }
+        },
+        {
+          "name": "idl_cid",
+          "type": "string"
+        },
+        {
+          "name": "idl_sha256",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "code_cid",
+          "type": "string"
+        },
+        {
+          "name": "source_url",
+          "type": "string"
+        },
+        {
+          "name": "commit",
+          "type": "string"
+        },
+        {
+          "name": "docker_tag",
+          "type": "string"
+        },
+        {
+          "name": "manifest_path",
+          "type": "string"
+        },
+        {
+          "name": "bin_name",
+          "type": "string"
+        },
+        {
+          "name": "claimed_image_id",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Update",
+      "tag": 1,
+      "docs": "Update an existing registry entry (only the original registering author may update).",
+      "fields": [
+        {
+          "name": "program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "ts",
+          "type": "u64"
+        },
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        },
+        {
+          "name": "author_name",
+          "type": "string"
+        },
+        {
+          "name": "description",
+          "type": "string"
+        },
+        {
+          "name": "tags",
+          "type": {
+            "vec": "string"
+          }
+        },
+        {
+          "name": "idl_cid",
+          "type": "string"
+        },
+        {
+          "name": "idl_sha256",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "code_cid",
+          "type": "string"
+        },
+        {
+          "name": "source_url",
+          "type": "string"
+        },
+        {
+          "name": "commit",
+          "type": "string"
+        },
+        {
+          "name": "docker_tag",
+          "type": "string"
+        },
+        {
+          "name": "manifest_path",
+          "type": "string"
+        },
+        {
+          "name": "bin_name",
+          "type": "string"
+        },
+        {
+          "name": "claimed_image_id",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "state_types": [
+    "RegistryState"
+  ],
+  "types": [
+    {
+      "name": "BuildConfig",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "docker_tag",
+          "type": "string"
+        },
+        {
+          "name": "manifest_path",
+          "type": "string"
+        },
+        {
+          "name": "bin_name",
+          "type": "string"
+        }
+      ]
+    },
+    {
+      "name": "Entry",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "program_id",
+          "type": "account_id"
+        },
+        {
+          "name": "author",
+          "type": "account_id"
+        },
+        {
+          "name": "kind",
+          "type": {
+            "defined": "Kind"
+          }
+        },
+        {
+          "name": "fields",
+          "type": {
+            "defined": "Fields"
+          }
+        },
+        {
+          "name": "registered_at_ms",
+          "type": "u64"
+        },
+        {
+          "name": "updated_at_ms",
+          "type": "u64"
+        },
+        {
+          "name": "slot",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "Fields",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "name",
+          "type": "string"
+        },
+        {
+          "name": "version",
+          "type": "string"
+        },
+        {
+          "name": "author_name",
+          "type": "string"
+        },
+        {
+          "name": "description",
+          "type": "string"
+        },
+        {
+          "name": "tags",
+          "type": {
+            "vec": "string"
+          }
+        },
+        {
+          "name": "idl_cid",
+          "type": "string"
+        },
+        {
+          "name": "idl_sha256",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "code_cid",
+          "type": "string"
+        },
+        {
+          "name": "source_url",
+          "type": "string"
+        },
+        {
+          "name": "commit",
+          "type": "string"
+        },
+        {
+          "name": "build",
+          "type": {
+            "defined": "BuildConfig"
+          }
+        },
+        {
+          "name": "claimed_image_id",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Kind",
+      "kind": "enum",
+      "variants": [
+        {
+          "name": "Deployer"
+        },
+        {
+          "name": "ThirdParty"
+        }
+      ]
+    },
+    {
+      "name": "RegistryState",
+      "kind": "enum",
+      "variants": [
+        {
+          "name": "Entry",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "Entry"
+              }
+            }
+          ]
+        },
+        {
+          "name": "Slot",
+          "fields": [
+            {
+              "name": "0",
+              "type": {
+                "defined": "SlotState"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "SlotState",
+      "kind": "struct",
+      "fields": [
+        {
+          "name": "entry_address",
+          "type": "account_id"
+        }
+      ]
+    }
+  ]
+}

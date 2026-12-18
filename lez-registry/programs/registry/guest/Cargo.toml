@@ -1,0 +1,23 @@
+[package]
+name = "registry-guest"
+version = "0.1.0"
+edition = "2021"
+# The risc0 guest toolchain's rustc: dependencies resolve to versions that support it.
+rust-version = "1.88"
+
+# Standalone workspace so the guest builds cleanly inside the risc0 Docker container.
+[workspace]
+resolver = "3"
+
+[profile.release]
+debug = 0
+strip = "symbols"
+
+[[bin]]
+name = "registry"
+path = "src/bin/registry.rs"
+
+[dependencies]
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+registry_program = { path = "../program" }
+risc0-zkvm = { version = "=3.1.0", default-features = false }

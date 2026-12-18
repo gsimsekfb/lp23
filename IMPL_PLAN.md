@@ -31,7 +31,7 @@
 > - **Spike cycle counts (`SessionInfo::cycles()`):** Hop 1 (`WritePda`) = `13,585` cycles (1 seg), Hop 2 (`Store`) = `12,075` cycles (1 seg), total `25,660` (matches localnet execution gas).
 > - **Logos Storage (`logosstorage/logos-storage-nim:latest`, rev `8f4d970`):** Standalone Docker start needs `storage --api-bindaddr=0.0.0.0 --api-port=8080 --nat=extip:127.0.0.1` (`--api-*` flags are hidden in `conf.nim`). Verified `POST /api/storage/v1/data`, `GET /api/storage/v1/data`, `GET /api/storage/v1/data/{cid}`, and `GET /api/storage/v1/data/{cid}/network/stream` byte-for-byte. Upstream marks REST as test/debug/upload while Logos Core modules use `storage_module` — matching our `StorageClient` trait + `storage_module` split.
 > - **Testnet 0.4 & faucet:** `https://testnet.lez.logos.co` (zone `52a0e231...`) passed LEZ `v0.4.1` `wallet check-health` at block `18710`. `lez-faucet` `claimd` (`https://rog-devbox.tail957e2.ts.net:8443/healthz`) is reachable (`sequencer: "ok"`) but currently reports `hot_balance: "0"` — use localnet for development and check faucet funding before Stage 6.
-> - **Stage 1 starting note:** An initial scaffold already exists at `lez-registry/programs/registry/core/`; review/align it with `#[cfg_attr(feature = "idl", spel_attrs::...)]` and `spel init` guest layout in Stage 1.
+> - **Stage 1 findings (verified Dec 2026):** `risc0-zkvm` must be pinned to `=3.1.0` in both `program` and `guest` to match `r0vm 3.1.0` and `lez v0.4.1`. Using `AccountId` + a single `RegistryState` enum + flat external `Message` variants (with `Internal` separate and unmarked) makes `spel send` and `spel inspect` work out of the box without JSON escaping or `--type`. Built guest `ImageID`: `f91b7e10d1f26767dc171fcf04a2429eef8c41bc6d921bc673aee906a35798ec`, `sha256`: `f2ba37cba155d6d27391bbda4737306ea5b055b02e4bd9894ebee7fafb7ab343`. Measured `Register` = `29,625 + 38,841 + 14,610 = 83,076` cycles (`1` seg/hop); `Update` = `28,674 + 33,680 = 62,354` cycles (`1` seg/hop).
 
 ---
 
@@ -45,17 +45,17 @@ All addresses can be derived on the client. No indexer is needed for lookup or e
 |---|---|---|
 | Deployer entry | `pda(REG, H("dep" ‖ program_id))` | `Entry` |
 | Third-party entry | `pda(REG, H("tp" ‖ program_id ‖ author))` | `Entry` |
-| Slot *n* | `pda(REG, H("slot" ‖ n))` | `entry_address` (32 B) |
+| Slot *n* | `pda(REG, H("slot" ‖ n))` | `RegistryState::Slot(SlotState { entry_address: AccountId })` (33 B) |
 
-`Entry` (Borsh, all strings length-capped, target ≤ ~1 KiB):
-`program_id, author, kind(Deployer|ThirdParty), name≤64, version≤32, author_name≤64, description≤280, tags≤5×24, idl_cid, idl_sha256[32], code_cid, source_url≤200 (optional git), commit≤64, build{docker_tag, manifest_path, bin_name}, claimed_image_id[32], registered_at_ms, updated_at_ms, slot`.
+`Entry` (Borsh, wrapped in `RegistryState::Entry(Entry)`, all strings length-capped, target ≤ ~1 KiB):
+`program_id: AccountId, author: AccountId, kind: Kind(Deployer|ThirdParty), fields: Fields { name≤64, version≤32, author_name≤64, description≤280, tags≤5×24, idl_cid≤128, idl_sha256: Hash32, code_cid≤128, source_url≤200 (optional git), commit≤64, build: BuildConfig { docker_tag≤128, manifest_path≤128, bin_name≤128 }, claimed_image_id: Hash32 }, registered_at_ms, updated_at_ms, slot`.
 
-### 1.2 Messages (one `Message` enum, append-only)
+### 1.2 Messages (external `Message` enum + separate `Internal` enum, both append-only)
 
 | Message | Root actor (signed) | Effect |
 |---|---|---|
-| `Register{program_id, slot, ts, fields…}` | `(signer, REG)` | Hop 1 checks `is_authorized && from==None`. If `signer == program_id`, kind = **Deployer**, else **ThirdParty**. Hop 1 sends `Create` to the entry PDA (seed grant), which must be empty. That hop sends `SetSlot` to slot PDA `slot`, which must be empty. Window `[ts, ts+10m)`. |
-| `Update{program_id, ts, version, description, idl_cid, idl_sha256, code/source fields}` | `(signer, REG)` | Same entry address as Register. Entry checks `from == (author, REG)`. |
+| `Register{program_id, slot, ts, <flat fields>}` | `(signer, REG)` | Hop 1 checks `is_authorized && from==None`. If `signer == program_id`, kind = **Deployer**, else **ThirdParty**. Hop 1 sends `Internal::Create{entry}` to the entry PDA (`SyncMessage::with_pda_seeds`), which must be empty. That hop sends `Internal::SetSlot{entry_address}` to slot PDA `slot`, which must be empty. `try_timestamp_window(ts..ts+TS_WINDOW_MS)` (`600_000` ms). |
+| `Update{program_id, ts, <flat fields>}` | `(signer, REG)` | Sends `Internal::Apply{ts, fields}` to the same entry PDA, which checks `from == (author, REG)`. |
 | *(post-MVP)* `TransferAuthorship` | both parties sign | Optional in spec, so it is skipped for MVP. |
 
 - **Unauthorised deployer entry is impossible by construction:** a deployer entry can only be written by a root call on `(program_id, REG)`, and that needs the header key's signature. The demo sends `Register` to `(P, REG)` without P's key and gets "Refused in simulation" or a revert.
@@ -85,8 +85,10 @@ All addresses can be derived on the client. No indexer is needed for lookup or e
 
 ```
 lez-registry/
-  programs/registry/core/      # registry_core: Message, Entry, limits, PDA seeds (shared by guest/SDK)
-  programs/registry/methods/   # lee_core guest (actor_entrypoint!) + unit tests
+  spel.toml                    # SPEL project manifest (program address, IDL, binary, core path)
+  programs/registry/core/      # registry_core: Message, Internal, RegistryState, Entry, SlotState, Fields, limits, PDA seeds/helpers, errors
+  programs/registry/program/   # registry_program: lee_core handle_raw/handle_message/handle_internal + host unit & zkVM cycle tests
+  programs/registry/guest/     # registry-guest (standalone workspace, rust-version = "1.88", excluded from root): actor_entrypoint!
   crates/sdk/                  # Rust SDK: addresses, read/list/search, IDL fetch, tx builders, verify
   crates/cli/                  # `lez-registry` binary (uses sdk + LEZ wallet crate, pinned v0.4.1)
   crates/ffi/                  # registry_ffi C ABI (cbindgen) for the module
@@ -115,14 +117,14 @@ lez-registry/
 **Manual test:** `spel program-info <addr> --verify target/guest/riscv32im-risc0-zkvm-elf/docker/spike_stage0.bin` prints a match. ✅
 
 ### Stage 1: Registry program (≈1 week)
-- [ ] 1.1 `registry_core`: `Message`, `Entry`, `Kind`, limits, seed helpers (`dep_seed`, `tp_seed`, `slot_seed`), errors.
-- [ ] 1.2 Guest handler: `Register`, `Update`, internal `Create`/`SetSlot`/`Apply` hops. Auth checks: `is_authorized && from==None` at the root, `from_own_program` plus the expected sender inside. Length validation. Validity window.
-- [ ] 1.3 Unit tests (host, `RISC0_DEV_MODE=1`): deployer vs third-party, unauthorised deployer refused, non-author update refused, duplicate refused, occupied slot refused, oversize fields refused.
-- [ ] 1.4 `spel generate-idl programs/registry/core` → `idl/registry.json`. Add a CI check that the committed IDL equals the regenerated one.
-- [ ] 1.5 `scripts/build-guest.sh` (pinned docker tag, deterministic `CARGO_TARGET_DIR`).
+- [x] 1.1 `registry_core` (`lez-registry/programs/registry/core/`): `Hash32`, `AccountId`, `Kind`, `BuildConfig`, `Fields`, `Entry`, `SlotState`, `RegistryState`, flat external `Message` + `Internal`, limits + `Fields::validate`, seed/PDA helpers (`dep_seed`/`dep_pda`, `tp_seed`/`tp_pda`, `slot_seed`/`slot_pda`), `Error`, and 4 passing host unit tests.
+- [x] 1.2 `programs/registry/program/` (`handle_raw` routing external `Message` vs `Internal` hops; `SyncMessage::with_pda_seeds` and `try_timestamp_window` for `Register`, `Update`, `Create`, `SetSlot`, `Apply`; auth & `Fields::validate` checks) + `programs/registry/guest/` (`actor_entrypoint!(raw ...)` with `risc0-zkvm = "=3.1.0"`) + `spel.toml` + `.cargo/config.toml` (`jobs = 4`).
+- [x] 1.3 Tests: 13 passing tests in `registry_program` (12 host unit tests covering deployer vs third-party 3-hop flows, unauthorised deployer, non-root call, duplicate entry, occupied slot, oversize fields, author update, non-author/nonexistent/oversize update, internal-message rejection + `measure_cycles_register_and_update` zkVM executor cycle test: `Register` `83,076` cycles, `Update` `62,354` cycles).
+- [x] 1.4 Added optional `spel-attrs` (`idl` feature) markers (`#[message]` on `Message`, `#[state]` on `RegistryState`), verified `cargo check -p registry_core --features idl -j 4`, generated `idl/registry.json` (`spel generate-idl`), and added `scripts/check-idl.sh` drift check.
+- [x] 1.5 Added `scripts/build-guest.sh` (`RISC0_DOCKER_CONTAINER_TAG=r0.1.91.1`, `CARGO_TARGET_DIR=target/guest`); verified byte-for-byte reproducible clean-copy rebuild (`ImageID` `f91b7e10...`, `sha256` `f2ba37cb...`).
 
-**Done when:** all unit tests pass and the guest builds reproducibly.
-**Manual test:** deploy to localnet, then use `spel send` to register and `spel inspect` to read the entry PDA.
+**Done when:** all unit tests pass (`17/17`) and the guest builds reproducibly (`diff -s` identical). ✅
+**Manual test:** deployed to standalone localnet, verified `spel program-info --verify`, `spel send` (`register` deployer, unauthorised refusal exit `2`, `register` third-party, author `update`), and `spel inspect` on entry/slot PDAs. ✅
 
 ### Stage 2: SDK (Rust) (≈1 week)
 - [ ] 2.1 Address derivation and RPC reads (`getAccountView`) for entries, slots and the loader header (ImageID, immutable).

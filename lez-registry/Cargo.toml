@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "programs/registry/core",
+    "programs/registry/program",
+]
+exclude = ["programs/registry/guest"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
