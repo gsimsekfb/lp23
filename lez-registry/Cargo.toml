@@ -3,9 +3,22 @@ resolver = "2"
 members = [
     "programs/registry/core",
     "programs/registry/program",
+    "crates/sdk",
 ]
 exclude = ["programs/registry/guest"]
 
 [workspace.package]
 edition = "2021"
 license = "MIT OR Apache-2.0"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.test]
+debug = "line-tables-only"

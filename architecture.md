@@ -1,5 +1,7 @@
 # LP-0023 LEZ Program Registry: High-Level Architecture
 
+## Diagram: 
+
 ```mermaid
 flowchart TB
     subgraph Consumers["Consumers (Logos ecosystem)"]

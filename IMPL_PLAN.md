@@ -32,6 +32,7 @@
 > - **Logos Storage (`logosstorage/logos-storage-nim:latest`, rev `8f4d970`):** Standalone Docker start needs `storage --api-bindaddr=0.0.0.0 --api-port=8080 --nat=extip:127.0.0.1` (`--api-*` flags are hidden in `conf.nim`). Verified `POST /api/storage/v1/data`, `GET /api/storage/v1/data`, `GET /api/storage/v1/data/{cid}`, and `GET /api/storage/v1/data/{cid}/network/stream` byte-for-byte. Upstream marks REST as test/debug/upload while Logos Core modules use `storage_module` — matching our `StorageClient` trait + `storage_module` split.
 > - **Testnet 0.4 & faucet:** `https://testnet.lez.logos.co` (zone `52a0e231...`) passed LEZ `v0.4.1` `wallet check-health` at block `18710`. `lez-faucet` `claimd` (`https://rog-devbox.tail957e2.ts.net:8443/healthz`) is reachable (`sequencer: "ok"`) but currently reports `hot_balance: "0"` — use localnet for development and check faucet funding before Stage 6.
 > - **Stage 1 findings (verified Dec 2026):** `risc0-zkvm` must be pinned to `=3.1.0` in both `program` and `guest` to match `r0vm 3.1.0` and `lez v0.4.1`. Using `AccountId` + a single `RegistryState` enum + flat external `Message` variants (with `Internal` separate and unmarked) makes `spel send` and `spel inspect` work out of the box without JSON escaping or `--type`. Built guest `ImageID`: `f91b7e10d1f26767dc171fcf04a2429eef8c41bc6d921bc673aee906a35798ec`, `sha256`: `f2ba37cba155d6d27391bbda4737306ea5b055b02e4bd9894ebee7fafb7ab343`. Measured `Register` = `29,625 + 38,841 + 14,610 = 83,076` cycles (`1` seg/hop); `Update` = `28,674 + 33,680 = 62,354` cycles (`1` seg/hop).
+> - **Stage 2 findings (verified Dec 2026):** Added `lez-registry-sdk` (`crates/sdk/`) to the workspace with zero changes to `programs/registry/*` or `idl/registry.json`. All `32` unit tests (`15` SDK + `17` Stage 1), `clippy -p lez-registry-sdk --all-targets --no-deps`, `cargo fmt -p lez-registry-sdk -- --check`, and `localnet` integration tests (`localnet_full_lifecycle` + `localnet_verify_docker_rebuild`) passed against fresh standalone LEZ `v0.4.1` + `logos-storage-nim` REST. `cargo risczero build` (v3.1.0) runs `cargo +risc0 fetch --locked` followed by `cargo +risc0 build --release --locked` inside `risczero/risc0-guest-builder:<tag>` and does not expose `--network=none` (network is used to fetch `Cargo.lock`-pinned dependencies); `verify()` pins `RISC0_DOCKER_CONTAINER_TAG` and `CARGO_BUILD_JOBS=4` and checks `ImageID` strictly against the on-chain program-loader header. Note: standalone `sequencer_service` uses an in-memory `MockBedrockActor`, so localnet runs/tests should spin up a fresh temporary `sequencer_home` via `sequencer_service setup --create-channel`.
 
 ---
 
@@ -68,9 +69,9 @@ All addresses can be derived on the client. No indexer is needed for lookup or e
 - **Source hosting = both.** The Storage tarball is the canonical code pointer, so there is no liveness dependency on GitHub. An optional `source_url` plus `commit` is kept for humans and for a fallback rebuild.
 
 ### 1.4 Source verification
-- `lez-registry verify <program_id>` fetches the source (Storage CID, falling back to git+commit). It then runs `cargo risczero build` with the pinned `docker_tag` and **network disabled**, computes the ImageID, and compares it with the **on-chain header `image_id`** (not with `claimed_image_id`). A match writes `~/.config/lez-registry/verified.json` keyed by `(program_id, image_id)`, so a later upgrade invalidates it automatically.
+- `lez-registry verify <program_id>` fetches the source (Storage CID, falling back to git+commit). It then runs `cargo risczero build` inside the pinned `docker_tag` container using `--locked` (`Cargo.lock`), computes the ImageID, and compares it with the **on-chain header `image_id`** (not with `claimed_image_id`). A match writes `~/.config/lez-registry/verified.json` keyed by `(program_id, image_id)`, so a later upgrade invalidates it automatically.
 - Mutable programs are flagged ("verified for current code; program is upgradeable").
-- The `build.rs` provenance attack (Accretion) is limited by rebuilding from the exact tarball inside the pinned container with no network. The remaining risk is documented.
+- The `build.rs` provenance attack (Accretion) is limited by rebuilding from the exact tarball inside the pinned container with `Cargo.lock`-locked dependencies (`cargo risczero build` v3.1.0 runs `cargo fetch --locked` and does not expose `--network=none`). The remaining risk is documented.
 
 ### 1.5 Trusted-signer overlay
 - **MVP: none.** Verification is local only. This keeps the system free of centralised trust roots.
@@ -106,51 +107,51 @@ lez-registry/
 
 ### Stage 0: Spikes and environment (≈3–4 days)
 - [x] 0.1 Install toolchain: Rust (`1.98.1`), `rzup`/`cargo-risczero` (`3.1.0`), Docker (`29.1.3`), `spel` (`v0.8.1`), LEZ `wallet` & standalone `sequencer_service` (**v0.4.1**). *(Nix deferred to Stage 4.)*
-- [x] 0.2 Run the local standalone sequencer (`sequencer_service setup && start` at `http://127.0.0.1:3040`) and a wallet (`LEE_WALLET_HOME_DIR=~/lp23-deps/localnet/wallet_home`) with funded genesis accounts (`acct1`, `acct2`).
+- [x] 0.2 Start localnet and wallet: run the local standalone sequencer (`sequencer_service setup && start` at `http://127.0.0.1:3040`) and a wallet (`LEE_WALLET_HOME_DIR=~/lp23-deps/localnet/wallet_home`) with funded genesis accounts (`acct1`, `acct2`).
 - [x] 0.3 Hello-world/spike actor guest: built with pinned `RISC0_DOCKER_CONTAINER_TAG=r0.1.91.1`, deployed with `spel deploy`, tested `spel send` and `spel inspect`. Confirmed uncached clean-copy rebuild matches `ImageID` and `sha256` and passes `spel program-info --verify`.
-- [x] 0.4 Spiked **2-hop PDA write** (`with_pda_seeds`) and `try_timestamp_window`, confirmed duplicate PDA & expired window refusals (exit `2`), and measured cycles (`13,585` + `12,075` = `25,660` cycles, 1 seg each).
-- [x] 0.5 Ran local `logosstorage/logos-storage-nim:latest` container and verified REST `POST /api/storage/v1/data`, `GET /api/storage/v1/data/{cid}`, and `GET /api/storage/v1/data/{cid}/network/stream` byte-for-byte.
-- [x] 0.6 Confirmed `https://testnet.lez.logos.co` passes LEZ `v0.4.1` `wallet check-health` and checked `logos-co/lez-faucet` `claimd` status (`hot_balance: "0"`).
-- [x] 0.7 Re-read the spec and updated this plan with Stage 0 findings.
+- [x] 0.4 2-hop PDA and timestamp spike: spiked **2-hop PDA write** (`with_pda_seeds`) and `try_timestamp_window`, confirmed duplicate PDA & expired window refusals (exit `2`), and measured cycles (`13,585` + `12,075` = `25,660` cycles, 1 seg each).
+- [x] 0.5 Local Logos Storage spike: ran local `logosstorage/logos-storage-nim:latest` container and verified REST `POST /api/storage/v1/data`, `GET /api/storage/v1/data/{cid}`, and `GET /api/storage/v1/data/{cid}/network/stream` byte-for-byte.
+- [x] 0.6 Check testnet and faucet: confirmed `https://testnet.lez.logos.co` passes LEZ `v0.4.1` `wallet check-health` and checked `logos-co/lez-faucet` `claimd` status (`hot_balance: "0"`).
+- [x] 0.7 Review spec and update plan: re-read the spec and updated this plan with Stage 0 findings.
 
 **Done when:** a toy program deploys, writes a PDA via 2 hops on localnet, and a rebuild reproduces its ImageID. ✅
 **Manual test:** `spel program-info <addr> --verify target/guest/riscv32im-risc0-zkvm-elf/docker/spike_stage0.bin` prints a match. ✅
 
 ### Stage 1: Registry program (≈1 week)
 - [x] 1.1 `registry_core` (`lez-registry/programs/registry/core/`): `Hash32`, `AccountId`, `Kind`, `BuildConfig`, `Fields`, `Entry`, `SlotState`, `RegistryState`, flat external `Message` + `Internal`, limits + `Fields::validate`, seed/PDA helpers (`dep_seed`/`dep_pda`, `tp_seed`/`tp_pda`, `slot_seed`/`slot_pda`), `Error`, and 4 passing host unit tests.
-- [x] 1.2 `programs/registry/program/` (`handle_raw` routing external `Message` vs `Internal` hops; `SyncMessage::with_pda_seeds` and `try_timestamp_window` for `Register`, `Update`, `Create`, `SetSlot`, `Apply`; auth & `Fields::validate` checks) + `programs/registry/guest/` (`actor_entrypoint!(raw ...)` with `risc0-zkvm = "=3.1.0"`) + `spel.toml` + `.cargo/config.toml` (`jobs = 4`).
+- [x] 1.2 Program and guest crates: `programs/registry/program/` (`handle_raw` routing external `Message` vs `Internal` hops; `SyncMessage::with_pda_seeds` and `try_timestamp_window` for `Register`, `Update`, `Create`, `SetSlot`, `Apply`; auth & `Fields::validate` checks) + `programs/registry/guest/` (`actor_entrypoint!(raw ...)` with `risc0-zkvm = "=3.1.0"`) + `spel.toml` + `.cargo/config.toml` (`jobs = 4`).
 - [x] 1.3 Tests: 13 passing tests in `registry_program` (12 host unit tests covering deployer vs third-party 3-hop flows, unauthorised deployer, non-root call, duplicate entry, occupied slot, oversize fields, author update, non-author/nonexistent/oversize update, internal-message rejection + `measure_cycles_register_and_update` zkVM executor cycle test: `Register` `83,076` cycles, `Update` `62,354` cycles).
-- [x] 1.4 Added optional `spel-attrs` (`idl` feature) markers (`#[message]` on `Message`, `#[state]` on `RegistryState`), verified `cargo check -p registry_core --features idl -j 4`, generated `idl/registry.json` (`spel generate-idl`), and added `scripts/check-idl.sh` drift check.
-- [x] 1.5 Added `scripts/build-guest.sh` (`RISC0_DOCKER_CONTAINER_TAG=r0.1.91.1`, `CARGO_TARGET_DIR=target/guest`); verified byte-for-byte reproducible clean-copy rebuild (`ImageID` `f91b7e10...`, `sha256` `f2ba37cb...`).
+- [x] 1.4 Generate IDL and drift check: added optional `spel-attrs` (`idl` feature) markers (`#[message]` on `Message`, `#[state]` on `RegistryState`), verified `cargo check -p registry_core --features idl -j 4`, generated `idl/registry.json` (`spel generate-idl`), and added `scripts/check-idl.sh` drift check.
+- [x] 1.5 Reproducible guest build script: added `scripts/build-guest.sh` (`RISC0_DOCKER_CONTAINER_TAG=r0.1.91.1`, `CARGO_TARGET_DIR=target/guest`); verified byte-for-byte reproducible clean-copy rebuild (`ImageID` `f91b7e10...`, `sha256` `f2ba37cb...`).
 
 **Done when:** all unit tests pass (`17/17`) and the guest builds reproducibly (`diff -s` identical). ✅
 **Manual test:** deployed to standalone localnet, verified `spel program-info --verify`, `spel send` (`register` deployer, unauthorised refusal exit `2`, `register` third-party, author `update`), and `spel inspect` on entry/slot PDAs. ✅
 
 ### Stage 2: SDK (Rust) (≈1 week)
-- [ ] 2.1 Address derivation and RPC reads (`getAccountView`) for entries, slots and the loader header (ImageID, immutable).
-- [ ] 2.2 `resolve(program_id) -> {deployer_entry?, header, idl: Available(json) | Unavailable(reason)}`. **Graceful degradation:** a missing CID, a fetch error, a hash mismatch or a parse failure gives `Unavailable` and the metadata still returns.
-- [ ] 2.3 `list()` (slot scan + batch read), `search(name|author|tag)`, and `third_party_entries(program_id)` (filter of the list).
-- [ ] 2.4 Storage client trait: `LogosStorageRest` (default) plus `LocalDir` (tests only). `publish_idl` and `publish_source(commit)` return CID and sha256.
-- [ ] 2.5 Tx builders: `register(...)`, `update(...)`. The builder fills the access list (root, entry PDA, slot PDA), picks the first empty slot, reads clock → `ts`, and retries once on a slot race.
-- [ ] 2.6 `verify(program_id)`: fetch source → docker build (no network) → ImageID → compare with the header → write the local verified store.
-- [ ] 2.7 No telemetry. The only network targets are the configured sequencer and storage node (stated in the README).
+- [x] 2.1 On-chain reads: address derivation and RPC reads (`getAccountView`) for entries, slots and the loader header (ImageID, immutable).
+- [x] 2.2 Program resolution: `resolve(program_id) -> {deployer_entry?, header, idl: Available(json) | Unavailable(reason)}`. **Graceful degradation:** a missing CID, a fetch error, a hash mismatch or a parse failure gives `Unavailable` and the metadata still returns.
+- [x] 2.3 Discovery and search: `list()` (slot scan + batch read), `search(name|author|tag)`, and `third_party_entries(program_id)` (filter of the list).
+- [x] 2.4 Storage client trait: `LogosStorageRest` (default) plus `LocalDir` (tests only). `publish_idl` and `publish_source(commit)` return CID and sha256.
+- [x] 2.5 Tx builders: `register(...)`, `update(...)`. The builder fills the access list (root, entry PDA, slot PDA), picks the first empty slot, reads clock → `ts`, and retries once on a slot race.
+- [x] 2.6 `verify(program_id)`: fetch source → pinned docker build (`--locked`) → ImageID → compare with the header → write the local verified store.
+- [x] 2.7 No telemetry: the only network targets are the configured sequencer and storage node (plus `source_url` only during explicit `verify` git fallback; to be stated in the README).
 
-**Done when:** SDK integration tests pass against localnet.
-**Manual test:** `cargo run --example resolve -- <program_id>` prints metadata, and IDL "unavailable" when the storage node is stopped.
+**Done when:** SDK integration tests pass against localnet. ✅
+**Manual test:** `cargo run -p lez-registry-sdk --example resolve -- <program_id>` prints metadata, and IDL "unavailable" when the storage node is stopped. ✅
 
 ### Stage 3: CLI (≈3–4 days)
-- [ ] 3.1 `lez-registry register --program <id> --name … --version … --idl idl.json --source . --commit <sha> --build-tag r0.1.91.1 --manifest … --bin … [--signer <acct>] --fee-payer <acct>`. Uploads the IDL and source tarball, then submits.
-- [ ] 3.2 `update`, `get <program_id>`, `list`, `search <q> [--author]`, `verify <program_id>`, `verified` (show local marks), `stats --by-month` (adoption evidence).
-- [ ] 3.3 Clear exit codes (0 ok / 2 refused or no-op / 1 error), `--json` output, and config via env (`LEE_WALLET_HOME_DIR`, `LEZ_SEQUENCER_URL`, `LOGOS_STORAGE_URL`).
+- [ ] 3.1 Register command: `lez-registry register --program <id> --name … --version … --idl idl.json --source . --commit <sha> --build-tag r0.1.91.1 --manifest … --bin … [--signer <acct>] --fee-payer <acct>`. Uploads the IDL and source tarball, then submits.
+- [ ] 3.2 Query, update, verify, and stats commands: `update`, `get <program_id>`, `list`, `search <q> [--author]`, `verify <program_id>`, `verified` (show local marks), `stats --by-month` (adoption evidence).
+- [ ] 3.3 CLI ergonomics and config: clear exit codes (0 ok / 2 refused or no-op / 1 error), `--json` output, and config via env (`LEE_WALLET_HOME_DIR`, `LEZ_SEQUENCER_URL`, `LOGOS_STORAGE_URL`).
 
 **Done when:** every success-criterion verb works from the CLI on localnet.
 **Manual test:** the full "register → get → update → search → verify" flow by hand. Then try `register` with `--signer` ≠ program header using deployer mode and confirm it is refused.
 
 ### Stage 4: Logos Core module + catalog (≈1 week)
 - [ ] 4.1 `crates/ffi` (`registry_ffi`): encode messages, decode entries, derive addresses, parse the IDL. cbindgen header.
-- [ ] 4.2 `modules/registry_module` (`type: core`, `interface: universal`, deps `lez_core`, `storage_module`). API (every method returns JSON `{status, error, …}`): `resolve`, `getEntry`, `list`, `search`, `fetchIdl`, `register`, `update`, `programInfo`.
-- [ ] 4.3 Module tests (`tests.mockCLibs`) and `nix build .#lgx-portable` on Linux and macOS.
-- [ ] 4.4 Fork `logos-modules-release-base`, add the module, release, and record the `logos-repo.json` URL. Install via `lgpd`/package-manager UI.
+- [ ] 4.2 Logos Core module: `modules/registry_module` (`type: core`, `interface: universal`, deps `lez_core`, `storage_module`). API (every method returns JSON `{status, error, …}`): `resolve`, `getEntry`, `list`, `search`, `fetchIdl`, `register`, `update`, `programInfo`.
+- [ ] 4.3 Test and package module: module tests (`tests.mockCLibs`) and `nix build .#lgx-portable` on Linux and macOS.
+- [ ] 4.4 Publish to module catalog: fork `logos-modules-release-base`, add the module, release, and record the `logos-repo.json` URL. Install via `lgpd`/package-manager UI.
 
 **Done when:** the module installs from our catalog into Basecamp/`logoscore` and `resolve` works against testnet.
 **Manual test:** `logoscore … call lez_registry_module resolve <program_id>`.
@@ -165,9 +166,9 @@ lez-registry/
 **Done when:** CI is green and `demo.sh` passes on a fresh Linux VM and a Mac.
 
 ### Stage 6: Testnet 0.4 launch = MVP release (≈2–3 days)
-- [ ] 6.1 Deploy the registry to testnet 0.4 (decide on immutable vs upgradeable; recommend **upgradeable until submission, then `spel finalize`**). Record it in `DEPLOYMENTS.md`.
-- [ ] 6.2 **Register the registry in itself** (deployer entry, IDL + source on Storage, verified build).
-- [ ] 6.3 Tag `v0.1.0`, publish the catalog release, and announce it. **Start the 2-month adoption clock as early as possible.**
+- [ ] 6.1 Deploy to testnet 0.4: deploy the registry to testnet 0.4 (decide on immutable vs upgradeable; recommend **upgradeable until submission, then `spel finalize`**). Record it in `DEPLOYMENTS.md`.
+- [ ] 6.2 Self-register: **Register the registry in itself** (deployer entry, IDL + source on Storage, verified build).
+- [ ] 6.3 Release and announce MVP: tag `v0.1.0`, publish the catalog release, and announce it. **Start the 2-month adoption clock as early as possible.**
 
 **MVP exit criteria:** every Functionality, Usability, Reliability, Performance and Supportability box in the spec is checked, except the adoption metrics.
 
@@ -178,9 +179,9 @@ lez-registry/
 ### Stage 7: Adoption tooling (make registering and integrating very easy) (≈1–2 weeks, overlaps Stage 8)
 - [ ] 7.1 `lez-registry init-entry`: reads `spel.toml` and git, prefills fields, prints the exact register command.
 - [ ] 7.2 Reusable **GitHub Action** `lez-registry-action`: on release, build reproducibly, upload the IDL and source, then register or update. Optional, opt-in.
-- [ ] 7.3 **Starter UI module template** (`ui_qml`) that calls `lez_registry_module.resolve` and renders name, author, verified state and IDL messages. Lets third parties integrate in under an hour.
-- [ ] 7.4 Reference "Registry Browser" UI module (ours; it does not count toward the 5, but serves as a demo and for screenshots).
-- [ ] 7.5 Help register the public example programs (lez-programs token/amm/ata, whisper-wall, multisig, RLN, payment-streams) by sending **PRs to their authors** so they register them themselves (third-party authorship counts).
+- [ ] 7.3 **Starter UI module template** (`ui_qml`): calls `lez_registry_module.resolve` and renders name, author, verified state and IDL messages. Lets third parties integrate in under an hour.
+- [ ] 7.4 Reference "Registry Browser" UI module: ours; it does not count toward the 5, but serves as a demo and for screenshots.
+- [ ] 7.5 Onboard public example programs: help register the public example programs (lez-programs token/amm/ata, whisper-wall, multisig, RLN, payment-streams) by sending **PRs to their authors** so they register them themselves (third-party authorship counts).
 
 ### Stage 8: Adoption campaign and evidence (≥ 2 months, starts right after Stage 6)
 - [ ] 8.1 Monthly targets: **≥ 10 new registrations each month**, aiming for 50 entries from ≥ 20 independent authors and **≥ 20 with verified source**. Track with `lez-registry stats --by-month --verified`.
@@ -189,16 +190,16 @@ lez-registry/
 - [ ] 8.4 Evidence log in `docs/ADOPTION.md`: entry list per month, verified subset, integration repo links, testimonial links.
 
 ### Stage 9: Optional hardening (only if time or feedback calls for it)
-- [ ] 9.1 `TransferAuthorship` (both parties sign) for third-party entries.
-- [ ] 9.2 Attestations (`Attest{entry, image_id, verdict}`) plus a **user-configurable** trusted-verifier list, inspectable and overridable.
-- [ ] 9.3 Windows and Android module builds (recommended platforms).
-- [ ] 9.4 Optional self-hostable indexer/cache (only if list scans get slow).
-- [ ] 9.5 Registry events (`getEvents`) for live-updating UIs.
+- [ ] 9.1 Authorship transfer: `TransferAuthorship` (both parties sign) for third-party entries.
+- [ ] 9.2 Attestations and trusted verifiers: `Attest{entry, image_id, verdict}` plus a **user-configurable** trusted-verifier list, inspectable and overridable.
+- [ ] 9.3 Additional platform builds: Windows and Android module builds (recommended platforms).
+- [ ] 9.4 Optional self-hostable indexer/cache: only if list scans get slow.
+- [ ] 9.5 Registry events: `getEvents` for live-updating UIs.
 
 ### Stage 10: Submission
-- [ ] 10.1 FURPS self-assessment (solution template `LP-0000.md`), evidence links, deployed program ID, IDL, `logos-repo.json` URL.
+- [ ] 10.1 Submission package: FURPS self-assessment (solution template `LP-0000.md`), evidence links, deployed program ID, IDL, `logos-repo.json` URL.
 - [ ] 10.2 Dry-run the evaluator flow: clean clone → `demo.sh`. Rebuild 3 random verified entries.
-- [ ] 10.3 Submit (max 3 submissions, at most 1 per week).
+- [ ] 10.3 Submit: max 3 submissions, at most 1 per week.
 
 ---
 
