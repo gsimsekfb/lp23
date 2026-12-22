@@ -33,6 +33,7 @@
 > - **Testnet 0.4 & faucet:** `https://testnet.lez.logos.co` (zone `52a0e231...`) passed LEZ `v0.4.1` `wallet check-health` at block `18710`. `lez-faucet` `claimd` (`https://rog-devbox.tail957e2.ts.net:8443/healthz`) is reachable (`sequencer: "ok"`) but currently reports `hot_balance: "0"` — use localnet for development and check faucet funding before Stage 6.
 > - **Stage 1 findings (verified Dec 2026):** `risc0-zkvm` must be pinned to `=3.1.0` in both `program` and `guest` to match `r0vm 3.1.0` and `lez v0.4.1`. Using `AccountId` + a single `RegistryState` enum + flat external `Message` variants (with `Internal` separate and unmarked) makes `spel send` and `spel inspect` work out of the box without JSON escaping or `--type`. Built guest `ImageID`: `f91b7e10d1f26767dc171fcf04a2429eef8c41bc6d921bc673aee906a35798ec`, `sha256`: `f2ba37cba155d6d27391bbda4737306ea5b055b02e4bd9894ebee7fafb7ab343`. Measured `Register` = `29,625 + 38,841 + 14,610 = 83,076` cycles (`1` seg/hop); `Update` = `28,674 + 33,680 = 62,354` cycles (`1` seg/hop).
 > - **Stage 2 findings (verified Dec 2026):** Added `lez-registry-sdk` (`crates/sdk/`) to the workspace with zero changes to `programs/registry/*` or `idl/registry.json`. All `32` unit tests (`15` SDK + `17` Stage 1), `clippy -p lez-registry-sdk --all-targets --no-deps`, `cargo fmt -p lez-registry-sdk -- --check`, and `localnet` integration tests (`localnet_full_lifecycle` + `localnet_verify_docker_rebuild`) passed against fresh standalone LEZ `v0.4.1` + `logos-storage-nim` REST. `cargo risczero build` (v3.1.0) runs `cargo +risc0 fetch --locked` followed by `cargo +risc0 build --release --locked` inside `risczero/risc0-guest-builder:<tag>` and does not expose `--network=none` (network is used to fetch `Cargo.lock`-pinned dependencies); `verify()` pins `RISC0_DOCKER_CONTAINER_TAG` and `CARGO_BUILD_JOBS=4` and checks `ImageID` strictly against the on-chain program-loader header. Note: standalone `sequencer_service` uses an in-memory `MockBedrockActor`, so localnet runs/tests should spin up a fresh temporary `sequencer_home` via `sequencer_service setup --create-channel`.
+> - **Stage 3 findings (verified Dec 2026):** Added `lez-registry-cli` (`crates/cli/`, binary `lez-registry`) to the workspace with zero changes to `programs/registry/*` or `idl/registry.json`. All `42` workspace unit tests (`10` CLI + `15` SDK + `17` Stage 1), `clippy -p lez-registry-cli --all-targets --no-deps -- -D warnings`, `cargo fmt`, `./scripts/check-idl.sh`, and the live `cli_localnet_full_lifecycle` E2E test (against fresh standalone LEZ `v0.4.1`, `logos-storage-nim` REST, and pinned `r0.1.91.1` Docker rebuild matching `ImageID` `f91b7e10...`) passed. Opening the wallet via `WalletCore::from_env_with_client(rpc.inner().clone())` guarantees the wallet and SDK share the exact `--sequencer-url` / `LEZ_SEQUENCER_URL` override; `--deployer` with a non-deployer `--signer` submits an unsigned deployer tx so simulation reliably refuses it with exit code `2`.
 
 ---
 
@@ -115,6 +116,7 @@ lez-registry/
 - [x] 0.7 Review spec and update plan: re-read the spec and updated this plan with Stage 0 findings.
 
 **Done when:** a toy program deploys, writes a PDA via 2 hops on localnet, and a rebuild reproduces its ImageID. ✅
+
 **Manual test:** `spel program-info <addr> --verify target/guest/riscv32im-risc0-zkvm-elf/docker/spike_stage0.bin` prints a match. ✅
 
 ### Stage 1: Registry program (≈1 week)
@@ -125,6 +127,7 @@ lez-registry/
 - [x] 1.5 Reproducible guest build script: added `scripts/build-guest.sh` (`RISC0_DOCKER_CONTAINER_TAG=r0.1.91.1`, `CARGO_TARGET_DIR=target/guest`); verified byte-for-byte reproducible clean-copy rebuild (`ImageID` `f91b7e10...`, `sha256` `f2ba37cb...`).
 
 **Done when:** all unit tests pass (`17/17`) and the guest builds reproducibly (`diff -s` identical). ✅
+
 **Manual test:** deployed to standalone localnet, verified `spel program-info --verify`, `spel send` (`register` deployer, unauthorised refusal exit `2`, `register` third-party, author `update`), and `spel inspect` on entry/slot PDAs. ✅
 
 ### Stage 2: SDK (Rust) (≈1 week)
@@ -137,15 +140,36 @@ lez-registry/
 - [x] 2.7 No telemetry: the only network targets are the configured sequencer and storage node (plus `source_url` only during explicit `verify` git fallback; to be stated in the README).
 
 **Done when:** SDK integration tests pass against localnet. ✅
+
 **Manual test:** `cargo run -p lez-registry-sdk --example resolve -- <program_id>` prints metadata, and IDL "unavailable" when the storage node is stopped. ✅
 
 ### Stage 3: CLI (≈3–4 days)
-- [ ] 3.1 Register command: `lez-registry register --program <id> --name … --version … --idl idl.json --source . --commit <sha> --build-tag r0.1.91.1 --manifest … --bin … [--signer <acct>] --fee-payer <acct>`. Uploads the IDL and source tarball, then submits.
-- [ ] 3.2 Query, update, verify, and stats commands: `update`, `get <program_id>`, `list`, `search <q> [--author]`, `verify <program_id>`, `verified` (show local marks), `stats --by-month` (adoption evidence).
-- [ ] 3.3 CLI ergonomics and config: clear exit codes (0 ok / 2 refused or no-op / 1 error), `--json` output, and config via env (`LEE_WALLET_HOME_DIR`, `LEZ_SEQUENCER_URL`, `LOGOS_STORAGE_URL`).
+Implemented the `lez-registry` CLI (`lez-registry/crates/cli/`) on top of `lez-registry-sdk` and LEZ `wallet` v0.4.1, providing `register`, `update`, `get`, `list`, `search`, `verify`, `verified`, and `stats --by-month --verified` commands with env-based configuration, `--json` output, and standardized exit codes (`0`/`1`/`2`).
+- [x] 3.1 Register command: `lez-registry register --program <id> --name … --version … --idl idl.json --source . --commit <sha> --build-tag r0.1.91.1 --manifest … --bin … [--signer <acct>] --fee-payer <acct>`. Uploads the IDL and source tarball, then submits.
+- [x] 3.2 Query, update, verify, and stats commands: `update`, `get <program_id>`, `list`, `search <q> [--author]`, `verify <program_id>`, `verified` (show local marks), `stats --by-month` (adoption evidence).
+- [x] 3.3 CLI ergonomics and config: clear exit codes (0 ok / 2 refused or no-op / 1 error), `--json` output, and config via env (`LEE_WALLET_HOME_DIR`, `LEZ_SEQUENCER_URL`, `LOGOS_STORAGE_URL`).
 
-**Done when:** every success-criterion verb works from the CLI on localnet.
-**Manual test:** the full "register → get → update → search → verify" flow by hand. Then try `register` with `--signer` ≠ program header using deployer mode and confirm it is refused.
+**Done when:** every success-criterion verb works from the CLI on localnet. ✅
+
+**Manual test:** the full "register → get → update → search → verify" flow by hand. Then try `register` with `--signer` ≠ program header using deployer mode and confirm it is refused. ✅
+```bash
+cd /home/gokha/lp23/lez-registry
+export LEZ_REGISTRY_PROGRAM_ID=<deployed_registry_id>
+export LEZ_SEQUENCER_URL=http://127.0.0.1:3040
+export LOGOS_STORAGE_URL=http://127.0.0.1:8080
+export LEE_WALLET_HOME_DIR=~/lp23-deps/localnet/wallet_home
+export LEE_WALLET_PASSWORD=""
+
+cargo run -p lez-registry-cli -j 4 -- register --program "$LEZ_REGISTRY_PROGRAM_ID" --name lez-registry --version 0.1.0 --idl idl/registry.json --source . --build-tag r0.1.91.1 --manifest programs/registry/guest/Cargo.toml --bin registry --fee-payer acct1
+cargo run -p lez-registry-cli -j 4 -- register --program "$LEZ_REGISTRY_PROGRAM_ID" --deployer --signer acct2 --fee-payer acct1 --name spoof --version 9.9.9   # expect exit 2
+cargo run -p lez-registry-cli -j 4 -- get "$LEZ_REGISTRY_PROGRAM_ID"
+cargo run -p lez-registry-cli -j 4 -- get "$LEZ_REGISTRY_PROGRAM_ID" --storage-url http://127.0.0.1:1   # expect exit 0, IDL unavailable
+cargo run -p lez-registry-cli -j 4 -- update --program "$LEZ_REGISTRY_PROGRAM_ID" --version 0.1.1 --fee-payer acct1
+cargo run -p lez-registry-cli -j 4 -- search lez-registry
+cargo run -p lez-registry-cli -j 4 -- verify "$LEZ_REGISTRY_PROGRAM_ID" --jobs 4
+cargo run -p lez-registry-cli -j 4 -- verified
+cargo run -p lez-registry-cli -j 4 -- stats --by-month --verified
+```
 
 ### Stage 4: Logos Core module + catalog (≈1 week)
 - [ ] 4.1 `crates/ffi` (`registry_ffi`): encode messages, decode entries, derive addresses, parse the IDL. cbindgen header.
@@ -154,6 +178,7 @@ lez-registry/
 - [ ] 4.4 Publish to module catalog: fork `logos-modules-release-base`, add the module, release, and record the `logos-repo.json` URL. Install via `lgpd`/package-manager UI.
 
 **Done when:** the module installs from our catalog into Basecamp/`logoscore` and `resolve` works against testnet.
+
 **Manual test:** `logoscore … call lez_registry_module resolve <program_id>`.
 
 ### Stage 5: Tests, CI, cycles, docs (≈4–5 days)

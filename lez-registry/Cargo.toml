@@ -4,6 +4,7 @@ members = [
     "programs/registry/core",
     "programs/registry/program",
     "crates/sdk",
+    "crates/cli",
 ]
 exclude = ["programs/registry/guest"]
 

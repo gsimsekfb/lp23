@@ -3600,6 +3600,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lez-registry-cli"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "clap",
+ "futures",
+ "lez-registry-sdk",
+ "registry_core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "wallet",
+]
+
+[[package]]
 name = "lez-registry-sdk"
 version = "0.1.0"
 dependencies = [

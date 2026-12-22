@@ -1,0 +1,27 @@
+[package]
+name = "lez-registry-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "CLI for the LEZ Program Registry (LP-0023)"
+
+[[bin]]
+name = "lez-registry"
+path = "src/main.rs"
+
+[dependencies]
+lez-registry-sdk = { path = "../sdk" }
+registry_core = { path = "../../programs/registry/core" }
+wallet = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+
+clap = { version = "4", features = ["derive", "env"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process"] }
+async-trait = "0.1"
+futures = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
