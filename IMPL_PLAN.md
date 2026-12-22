@@ -34,6 +34,7 @@
 > - **Stage 1 findings (verified Dec 2026):** `risc0-zkvm` must be pinned to `=3.1.0` in both `program` and `guest` to match `r0vm 3.1.0` and `lez v0.4.1`. Using `AccountId` + a single `RegistryState` enum + flat external `Message` variants (with `Internal` separate and unmarked) makes `spel send` and `spel inspect` work out of the box without JSON escaping or `--type`. Built guest `ImageID`: `f91b7e10d1f26767dc171fcf04a2429eef8c41bc6d921bc673aee906a35798ec`, `sha256`: `f2ba37cba155d6d27391bbda4737306ea5b055b02e4bd9894ebee7fafb7ab343`. Measured `Register` = `29,625 + 38,841 + 14,610 = 83,076` cycles (`1` seg/hop); `Update` = `28,674 + 33,680 = 62,354` cycles (`1` seg/hop).
 > - **Stage 2 findings (verified Dec 2026):** Added `lez-registry-sdk` (`crates/sdk/`) to the workspace with zero changes to `programs/registry/*` or `idl/registry.json`. All `32` unit tests (`15` SDK + `17` Stage 1), `clippy -p lez-registry-sdk --all-targets --no-deps`, `cargo fmt -p lez-registry-sdk -- --check`, and `localnet` integration tests (`localnet_full_lifecycle` + `localnet_verify_docker_rebuild`) passed against fresh standalone LEZ `v0.4.1` + `logos-storage-nim` REST. `cargo risczero build` (v3.1.0) runs `cargo +risc0 fetch --locked` followed by `cargo +risc0 build --release --locked` inside `risczero/risc0-guest-builder:<tag>` and does not expose `--network=none` (network is used to fetch `Cargo.lock`-pinned dependencies); `verify()` pins `RISC0_DOCKER_CONTAINER_TAG` and `CARGO_BUILD_JOBS=4` and checks `ImageID` strictly against the on-chain program-loader header. Note: standalone `sequencer_service` uses an in-memory `MockBedrockActor`, so localnet runs/tests should spin up a fresh temporary `sequencer_home` via `sequencer_service setup --create-channel`.
 > - **Stage 3 findings (verified Dec 2026):** Added `lez-registry-cli` (`crates/cli/`, binary `lez-registry`) to the workspace with zero changes to `programs/registry/*` or `idl/registry.json`. All `42` workspace unit tests (`10` CLI + `15` SDK + `17` Stage 1), `clippy -p lez-registry-cli --all-targets --no-deps -- -D warnings`, `cargo fmt`, `./scripts/check-idl.sh`, and the live `cli_localnet_full_lifecycle` E2E test (against fresh standalone LEZ `v0.4.1`, `logos-storage-nim` REST, and pinned `r0.1.91.1` Docker rebuild matching `ImageID` `f91b7e10...`) passed. Opening the wallet via `WalletCore::from_env_with_client(rpc.inner().clone())` guarantees the wallet and SDK share the exact `--sequencer-url` / `LEZ_SEQUENCER_URL` override; `--deployer` with a non-deployer `--signer` submits an unsigned deployer tx so simulation reliably refuses it with exit code `2`.
+> - **Stage 4 findings (verified Dec 2026):** Added `registry_ffi` (`crates/ffi/`, 11 `extern "C"` JSON-envelope symbols + `cbindgen` header `include/registry_ffi.h`) and `lez_registry_module` (`modules/registry_module/`, `type: "core"`, `interface: "universal"`, `deps: [lez_core]`, `optional_dependencies: [storage_module]`) plus root and module Nix flakes (`logos-module-builder/0.4.0`, `lez_core rev c4a403de...`, `storage_module v3.2.0`). Renamed `register` → `registerEntry` (C++ reserved keyword). Built with `cache.nix.logos.co/public` (`trusted-users = root gokha` in `/etc/nix/nix.conf`); note `path:../..` in `modules/registry_module/flake.nix` copies `target/` (19G) when run locally, so local builds use the root flake (`lez-registry/flake.nix`, git-tracked source) while CI release runs from a clean checkout without `target/`. Verified: `50/50` workspace Rust tests (`10` CLI + `15` SDK + `4` core + `8` FFI + `13` program), `registry_ffi` clippy (`-D warnings`) & fmt, `./scripts/check-idl.sh`, `.#lidl` (all 8 methods), `.#lez-registry-module-tests` (`8/8` C++ tests), `.#lez-registry-module-lgx-portable` (`4.7M` `.lgx` containing `assets/lidl/*.lidl`, `manifest.json` v0.7.0, and `variants/linux-amd64/*.so`), and live `logoscore 0.2.2` smoke test against standalone localnet (`programInfo`, `list`, `search`, `resolve` returning metadata + header + graceful `idl.status: "unavailable"` when `storage_module` is absent).
 
 ---
 
@@ -172,14 +173,31 @@ cargo run -p lez-registry-cli -j 4 -- stats --by-month --verified
 ```
 
 ### Stage 4: Logos Core module + catalog (≈1 week)
-- [ ] 4.1 `crates/ffi` (`registry_ffi`): encode messages, decode entries, derive addresses, parse the IDL. cbindgen header.
-- [ ] 4.2 Logos Core module: `modules/registry_module` (`type: core`, `interface: universal`, deps `lez_core`, `storage_module`). API (every method returns JSON `{status, error, …}`): `resolve`, `getEntry`, `list`, `search`, `fetchIdl`, `register`, `update`, `programInfo`.
-- [ ] 4.3 Test and package module: module tests (`tests.mockCLibs`) and `nix build .#lgx-portable` on Linux and macOS.
+Implemented the `registry_ffi` C ABI library (`lez-registry/crates/ffi/`) and the `lez_registry_module` Logos Core module (`lez-registry/modules/registry_module/`) with Nix packaging, exposing `programInfo`, `resolve`, `getEntry`, `list`, `search`, `fetchIdl`, `registerEntry`, and `update` on top of `lez_core` and optional `storage_module` with graceful IDL degradation.
+- [x] 4.1 `crates/ffi` (`registry_ffi`): encode messages, decode entries/slots/headers/clock, derive addresses, parse/validate IDL, client-side search. `cbindgen` header (`include/registry_ffi.h`, 11 C ABI symbols).
+- [x] 4.2 Logos Core module: `modules/registry_module` (`type: core`, `interface: universal`, `dependencies: [lez_core]`, `optional_dependencies: [storage_module]`). API (every method returns JSON `{status, error, …}`): `programInfo`, `resolve`, `getEntry`, `list`, `search`, `fetchIdl`, `registerEntry` (avoids C++ `register` keyword), `update`.
+- [x] 4.3 Test and package module: module tests (`tests.mockCLibs = [ "registry_ffi" ]`, `8/8` passing) and `nix build .#lez-registry-module-lgx-portable` (`4.7M` portable `.lgx` verified on Linux; macOS leg runs via catalog CI).
 - [ ] 4.4 Publish to module catalog: fork `logos-modules-release-base`, add the module, release, and record the `logos-repo.json` URL. Install via `lgpd`/package-manager UI.
 
 **Done when:** the module installs from our catalog into Basecamp/`logoscore` and `resolve` works against testnet.
 
-**Manual test:** `logoscore … call lez_registry_module resolve <program_id>`.
+**Manual test:** `logoscore … call lez_registry_module resolve <program_id>`. *(Localnet `logoscore` flow verified; catalog install + testnet 0.4 pending 4.4 / Stage 6.)*
+```bash
+cd /home/gokha/lp23/lez-registry
+nix build --accept-flake-config --cores 4 --max-jobs 1 --no-link --print-out-paths .#lez-registry-module-tests
+nix build --accept-flake-config --cores 4 --max-jobs 1 --no-link --print-out-paths .#lez-registry-module-lgx-portable
+
+# Against a running localnet sequencer (with lez_core + lez_registry_module staged in $MODS, each with metadata.json + manifest.json):
+LEZ_REGISTRY_PROGRAM_ID=<deployed_registry_id> logoscore --config-dir /tmp/lc_cfg -m "$MODS" --persistence-path /tmp/lc_data daemon &
+logoscore --config-dir /tmp/lc_cfg load-module lez_core
+logoscore --config-dir /tmp/lc_cfg load-module lez_registry_module
+logoscore --config-dir /tmp/lc_cfg call lez_core open "$WAL_HOME/wallet_config.json" "$WAL_HOME/storage.json" "" true
+logoscore --config-dir /tmp/lc_cfg call lez_registry_module programInfo
+logoscore --config-dir /tmp/lc_cfg call lez_registry_module list
+logoscore --config-dir /tmp/lc_cfg call lez_registry_module search "lez-registry" "" ""
+logoscore --config-dir /tmp/lc_cfg call lez_registry_module resolve <deployed_registry_id>   # expects status: ok, idl.status: unavailable without storage_module
+logoscore --config-dir /tmp/lc_cfg stop
+```
 
 ### Stage 5: Tests, CI, cycles, docs (≈4–5 days)
 - [ ] 5.1 `tests/e2e`: start the standalone sequencer and a storage node (or `LocalDir` if a storage node cannot run in CI; document it), deploy the registry, self-register, and run the full lifecycle including the unauthorised-deployer rejection and the IDL-unavailable path.

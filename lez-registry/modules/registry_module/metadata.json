@@ -1,0 +1,35 @@
+{
+  "name": "lez_registry_module",
+  "display_name": "LEZ Program Registry",
+  "version": "0.1.0",
+  "type": "core",
+  "interface": "universal",
+  "category": "blockchain",
+  "description": "Universal Logos core module for the LEZ Program Registry (resolve, lookup, list, search, IDL fetch, register, update)",
+  "main": "lez_registry_module_plugin",
+  "codegen": {
+    "impl_header": "src/registry_module_impl.h",
+    "impl_class": "RegistryModuleImpl"
+  },
+  "dependencies": [
+    { "name": "lez_core", "version": "0.8.1" }
+  ],
+  "optional_dependencies": [
+    { "name": "storage_module", "version": "3.2.0" }
+  ],
+  "nix": {
+    "packages": {
+      "build": [],
+      "runtime": ["nlohmann_json"]
+    },
+    "external_libraries": [
+      { "name": "registry_ffi" }
+    ],
+    "cmake": {
+      "find_packages": [],
+      "extra_sources": [],
+      "extra_include_dirs": [],
+      "extra_link_libraries": []
+    }
+  }
+}
