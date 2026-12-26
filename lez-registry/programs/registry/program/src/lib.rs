@@ -12,7 +12,6 @@ use registry_core::{
 
 /// Top-level dispatcher used by the guest entrypoint: routes internal program hops
 /// separately from external `Message` calls.
-#[must_use]
 pub fn handle_raw(input: &ReceiveInput) -> Response {
     if input.from_own_program() {
         let internal: Internal =
@@ -64,7 +63,6 @@ fn build_fields(
 }
 
 /// Handles external root calls (`Message::Register`, `Message::Update`).
-#[must_use]
 pub fn handle_message(input: &ReceiveInput, message: Message) -> Response {
     assert!(
         input.is_authorized() && input.from.is_none(),
@@ -185,7 +183,6 @@ pub fn handle_message(input: &ReceiveInput, message: Message) -> Response {
 }
 
 /// Handles internal synchronous hops between registry actors.
-#[must_use]
 pub fn handle_internal(input: &ReceiveInput, internal: Internal) -> Response {
     assert!(
         input.from_own_program(),
@@ -648,10 +645,41 @@ mod tests {
         let _ = handle_raw(&input);
     }
 
+    fn max_fields(version: &str) -> Fields {
+        use registry_core::limits::{
+            MAX_AUTHOR_NAME, MAX_BUILD_FIELD, MAX_CID, MAX_COMMIT, MAX_DESCRIPTION, MAX_NAME,
+            MAX_SOURCE_URL, MAX_TAG, MAX_TAGS,
+        };
+        let fields = Fields {
+            name: "n".repeat(MAX_NAME),
+            version: version.into(),
+            author_name: "a".repeat(MAX_AUTHOR_NAME),
+            description: "d".repeat(MAX_DESCRIPTION),
+            tags: (0..MAX_TAGS)
+                .map(|i| format!("{i}{}", "t".repeat(MAX_TAG - 1)))
+                .collect(),
+            idl_cid: "i".repeat(MAX_CID),
+            idl_sha256: [0x11; 32],
+            code_cid: "c".repeat(MAX_CID),
+            source_url: "u".repeat(MAX_SOURCE_URL),
+            commit: "f".repeat(MAX_COMMIT),
+            build: BuildConfig {
+                docker_tag: "r".repeat(MAX_BUILD_FIELD),
+                manifest_path: "m".repeat(MAX_BUILD_FIELD),
+                bin_name: "b".repeat(MAX_BUILD_FIELD),
+            },
+            claimed_image_id: [0x22; 32],
+        };
+        fields.validate().expect("max_fields must be valid");
+        fields
+    }
+
     #[test]
     fn measure_cycles_register_and_update() {
         use lee_core::to_borsh_frame;
         use risc0_zkvm::{default_executor, ExecutorEnv};
+
+        const TX_GAS_CAP: u64 = 10_000_000;
 
         let bin_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../target/guest/riscv32im-risc0-zkvm-elf/docker/registry.bin");
@@ -671,64 +699,154 @@ mod tests {
             (session.cycles(), session.segments.len())
         };
 
+        let measure_register = |label: &str,
+                                signer: AccountId,
+                                prog_id: AccountId,
+                                reg: AccountId,
+                                slot: u64,
+                                ts: u64,
+                                fields: Fields|
+         -> Vec<u8> {
+            let msg = Message::register(prog_id, slot, ts, fields);
+            let in1 = root_input(signer, reg, &msg);
+            let r1 = handle_raw(&in1);
+            let (c1, s1) = exec(&in1);
+
+            let sync1 = &r1.sync_messages[0];
+            let in2 = ReceiveInput {
+                receiver: sync1.to,
+                from: Some(Actor::new(signer, reg)),
+                grants: [sync1.to].into(),
+                pre_state: ActorState::empty(),
+                message: sync1.message.clone(),
+            };
+            let r2 = handle_raw(&in2);
+            let (c2, s2) = exec(&in2);
+
+            let sync2 = &r2.sync_messages[0];
+            let in3 = ReceiveInput {
+                receiver: sync2.to,
+                from: Some(sync1.to),
+                grants: [sync2.to].into(),
+                pre_state: ActorState::empty(),
+                message: sync2.message.clone(),
+            };
+            let (c3, s3) = exec(&in3);
+            let total = c1 + c2 + c3;
+            let entry_bytes = r2.post_state.as_ref().unwrap().as_ref().to_vec();
+            println!(
+                    "REGISTER [{label}]: entry_bytes={} hop1={c1} ({s1} seg), hop2={c2} ({s2} seg), hop3={c3} ({s3} seg), total={total} ({:.2}% of 10M cap)",
+                    entry_bytes.len(),
+                    (total as f64 / TX_GAS_CAP as f64) * 100.0
+                );
+            assert!(c1 > 0 && c2 > 0 && c3 > 0);
+            assert_eq!((s1, s2, s3), (1, 1, 1));
+            assert!(total < TX_GAS_CAP);
+            entry_bytes
+        };
+
+        let measure_update = |label: &str,
+                              signer: AccountId,
+                              prog_id: AccountId,
+                              reg: AccountId,
+                              ts: u64,
+                              fields: Fields,
+                              existing_entry_bytes: Vec<u8>| {
+            let msg = Message::update(prog_id, ts, fields);
+            let in1 = root_input(signer, reg, &msg);
+            let r1 = handle_raw(&in1);
+            let (c1, s1) = exec(&in1);
+
+            let sync1 = &r1.sync_messages[0];
+            let in2 = ReceiveInput {
+                receiver: sync1.to,
+                from: Some(Actor::new(signer, reg)),
+                grants: [sync1.to].into(),
+                pre_state: ActorState::from(existing_entry_bytes),
+                message: sync1.message.clone(),
+            };
+            let r2 = handle_raw(&in2);
+            let (c2, s2) = exec(&in2);
+            let total = c1 + c2;
+            let post_bytes = r2.post_state.as_ref().unwrap().as_ref().len();
+            println!(
+                    "UPDATE   [{label}]: entry_bytes={post_bytes} hop1={c1} ({s1} seg), hop2={c2} ({s2} seg), total={total} ({:.2}% of 10M cap)",
+                    (total as f64 / TX_GAS_CAP as f64) * 100.0
+                );
+            assert!(c1 > 0 && c2 > 0);
+            assert_eq!((s1, s2), (1, 1));
+            assert!(total < TX_GAS_CAP);
+        };
+
         let reg = AccountId::new([9; 32]);
         let prog_id = AccountId::new([1; 32]);
+        let tp_author = AccountId::new([2; 32]);
+        let max_prog_id = AccountId::new([3; 32]);
         let ts0 = 1_700_000_000_000;
         let ts1 = 1_700_000_060_000;
 
-        // Register (3 hops)
-        let reg_msg = Message::register(prog_id, 0, ts0, sample_fields("0.1.0"));
-        let r_in1 = root_input(prog_id, reg, &reg_msg);
-        let r1 = handle_raw(&r_in1);
-        let (c_reg1, s_reg1) = exec(&r_in1);
+        let slot_state_bytes = RegistryState::Slot(SlotState {
+            entry_address: dep_pda(&reg, &prog_id),
+        })
+        .encode()
+        .len();
+        println!("SLOT STATE SIZE: {slot_state_bytes} bytes");
 
-        let sync1 = &r1.sync_messages[0];
-        let r_in2 = ReceiveInput {
-            receiver: sync1.to,
-            from: Some(Actor::new(prog_id, reg)),
-            grants: [sync1.to].into(),
-            pre_state: ActorState::empty(),
-            message: sync1.message.clone(),
-        };
-        let r2 = handle_raw(&r_in2);
-        let (c_reg2, s_reg2) = exec(&r_in2);
-
-        let sync2 = &r2.sync_messages[0];
-        let r_in3 = ReceiveInput {
-            receiver: sync2.to,
-            from: Some(sync1.to),
-            grants: [sync2.to].into(),
-            pre_state: ActorState::empty(),
-            message: sync2.message.clone(),
-        };
-        let (c_reg3, s_reg3) = exec(&r_in3);
-
-        // Update (2 hops)
-        let upd_msg = Message::update(prog_id, ts1, sample_fields("0.2.0"));
-        let u_in1 = root_input(prog_id, reg, &upd_msg);
-        let u1 = handle_raw(&u_in1);
-        let (c_upd1, s_upd1) = exec(&u_in1);
-
-        let usync1 = &u1.sync_messages[0];
-        let existing_entry_bytes = r2.post_state.as_ref().unwrap().as_ref().to_vec();
-        let u_in2 = ReceiveInput {
-            receiver: usync1.to,
-            from: Some(Actor::new(prog_id, reg)),
-            grants: [usync1.to].into(),
-            pre_state: ActorState::from(existing_entry_bytes),
-            message: usync1.message.clone(),
-        };
-        let (c_upd2, s_upd2) = exec(&u_in2);
-
-        println!(
-            "REGISTER CYCLES: hop1={c_reg1} ({s_reg1} seg), hop2={c_reg2} ({s_reg2} seg), hop3={c_reg3} ({s_reg3} seg), total={}",
-            c_reg1 + c_reg2 + c_reg3
+        let dep_entry = measure_register(
+            "deployer, typical",
+            prog_id,
+            prog_id,
+            reg,
+            0,
+            ts0,
+            sample_fields("0.1.0"),
         );
-        println!(
-            "UPDATE CYCLES:   hop1={c_upd1} ({s_upd1} seg), hop2={c_upd2} ({s_upd2} seg), total={}",
-            c_upd1 + c_upd2
+        let tp_entry = measure_register(
+            "third-party, typical",
+            tp_author,
+            prog_id,
+            reg,
+            1,
+            ts0,
+            sample_fields("0.1.0"),
         );
-        assert!(c_reg1 > 0 && c_reg2 > 0 && c_reg3 > 0);
-        assert!(c_upd1 > 0 && c_upd2 > 0);
+        let max_version = "v".repeat(registry_core::limits::MAX_VERSION);
+        let max_entry = measure_register(
+            "deployer, max-fields",
+            max_prog_id,
+            max_prog_id,
+            reg,
+            2,
+            ts0,
+            max_fields(&max_version),
+        );
+
+        measure_update(
+            "deployer, typical",
+            prog_id,
+            prog_id,
+            reg,
+            ts1,
+            sample_fields("0.2.0"),
+            dep_entry,
+        );
+        measure_update(
+            "third-party, typical",
+            tp_author,
+            prog_id,
+            reg,
+            ts1,
+            sample_fields("0.2.0"),
+            tp_entry,
+        );
+        measure_update(
+            "deployer, max-fields",
+            max_prog_id,
+            max_prog_id,
+            reg,
+            ts1,
+            max_fields(&max_version),
+            max_entry,
+        );
     }
 }

@@ -599,12 +599,13 @@ mod tests {
         if !bin_path.exists() {
             return;
         }
+        let expected = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../idl/registry.image-id"),
+        )
+        .expect("read idl/registry.image-id");
         let bytes = std::fs::read(&bin_path).unwrap();
         let id = compute_image_id(&bytes).unwrap();
-        assert_eq!(
-            hash32_to_hex(&id),
-            "f91b7e10d1f26767dc171fcf04a2429eef8c41bc6d921bc673aee906a35798ec"
-        );
+        assert_eq!(hash32_to_hex(&id), expected.trim());
     }
 
     #[test]

@@ -64,6 +64,7 @@ pub struct SlotState {
 
 /// State stored on registry PDA actors.
 #[cfg_attr(feature = "idl", spel_attrs::state)]
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub enum RegistryState {
     Entry(Entry),
@@ -219,7 +220,12 @@ impl Fields {
         check("source_url", &self.source_url, MAX_SOURCE_URL, false)?;
         check("commit", &self.commit, MAX_COMMIT, false)?;
         check("docker_tag", &self.build.docker_tag, MAX_BUILD_FIELD, false)?;
-        check("manifest_path", &self.build.manifest_path, MAX_BUILD_FIELD, false)?;
+        check(
+            "manifest_path",
+            &self.build.manifest_path,
+            MAX_BUILD_FIELD,
+            false,
+        )?;
         check("bin_name", &self.build.bin_name, MAX_BUILD_FIELD, false)?;
         Ok(())
     }
@@ -272,8 +278,13 @@ mod tests {
             updated_at_ms: 9,
             slot: 7,
         };
-        let int = Internal::Create { entry: entry.clone() };
-        assert_eq!(Internal::try_from_slice(&borsh::to_vec(&int).unwrap()).unwrap(), int);
+        let int = Internal::Create {
+            entry: entry.clone(),
+        };
+        assert_eq!(
+            Internal::try_from_slice(&borsh::to_vec(&int).unwrap()).unwrap(),
+            int
+        );
 
         let st = RegistryState::Entry(entry);
         assert_eq!(RegistryState::decode(&st.encode()), Some(st));

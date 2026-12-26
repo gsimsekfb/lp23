@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+CHECK=0
+for arg in "$@"; do
+  case "$arg" in
+    --check) CHECK=1 ;;
+    -h|--help)
+      echo "Usage: $0 [--check]"
+      echo "  --check  Verify rebuilt ImageID matches idl/registry.image-id"
+      exit 0
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
@@ -12,5 +28,26 @@ cargo risczero build --manifest-path programs/registry/guest/Cargo.toml
 
 BIN="$CARGO_TARGET_DIR/riscv32im-risc0-zkvm-elf/docker/registry.bin"
 echo "Built: $BIN"
-sha256sum "$BIN"
-spel program-id "$BIN"
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256sum "$BIN"
+else
+  shasum -a 256 "$BIN"
+fi
+
+ACTUAL_ID="$(spel program-id "$BIN" --format hex)"
+echo "ImageID: $ACTUAL_ID"
+
+if [ "$CHECK" -eq 1 ]; then
+  EXPECTED_FILE="$ROOT/idl/registry.image-id"
+  if [ ! -f "$EXPECTED_FILE" ]; then
+    echo "ERROR: missing expected ImageID file: $EXPECTED_FILE" >&2
+    exit 1
+  fi
+  EXPECTED_ID="$(tr -d '[:space:]' < "$EXPECTED_FILE")"
+  echo "Expected: $EXPECTED_ID"
+  if [ "$ACTUAL_ID" != "$EXPECTED_ID" ]; then
+    echo "ERROR: ImageID mismatch!" >&2
+    exit 1
+  fi
+  echo "ImageID matches idl/registry.image-id"
+fi

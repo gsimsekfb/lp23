@@ -1,0 +1,20 @@
+[package]
+name = "lez-registry-e2e"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Self-contained end-to-end integration tests for the LEZ Program Registry (LP-0023)"
+
+[dependencies]
+lez-registry-sdk = { path = "../../crates/sdk" }
+registry_core = { path = "../../programs/registry/core" }
+serde_json = "1.0"
+
+[dev-dependencies]
+common = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+wallet = { git = "https://github.com/logos-blockchain/logos-execution-zone.git", tag = "v0.4.1" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tempfile = "3"
+chrono = { version = "0.4", default-features = false, features = ["std"] }

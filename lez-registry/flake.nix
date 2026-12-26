@@ -39,12 +39,16 @@
           rustToolchain = pkgs.rust-bin.stable."1.94.0".default;
           craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
 
-          # Include Cargo sources plus crates/ffi/cbindgen.toml so build.rs can run cbindgen.
+          # Include Cargo sources plus crates/ffi/cbindgen.toml (for build.rs)
+          # and scripts/localnet-sequencer.json (for tests/e2e include_str!).
           cbindgenFilter = path: _type: builtins.match ".*cbindgen\\.toml$" path != null;
+          localnetJsonFilter = path: _type: builtins.match ".*localnet-sequencer\\.json$" path != null;
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
             filter = path: type:
-              (cbindgenFilter path type) || (craneLib.filterCargoSources path type);
+              (cbindgenFilter path type)
+              || (localnetJsonFilter path type)
+              || (craneLib.filterCargoSources path type);
           };
 
           commonArgs = {

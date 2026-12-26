@@ -1,0 +1,70 @@
+# LEZ Program Registry — Cycle Counts & Fees
+
+This document records the zkVM execution cycle counts and live standalone-sequencer fee receipts for the LEZ Program Registry (`registry_program`).
+
+## 1. Environment & Artifact
+
+| Item | Value |
+|---|---|
+| LEZ version | `v0.4.1` |
+| `risc0-zkvm` | `3.1.0` |
+| `RISC0_DOCKER_CONTAINER_TAG` | `r0.1.91.1` |
+| Committed `ImageID` ([`idl/registry.image-id`](../idl/registry.image-id)) | `4f56d70e93512e73a8361999b8e20d9f020330f356fd13c714ef34f01ebe26c0` |
+| Binary `sha256` (`registry.bin`) | `8126a92dd5b2ae50d685a40caad71d4ac9e76ebbc4615564994dd6ae23456ead` |
+| LEZ transaction gas cap | `10,000,000` cycles |
+
+> **Note:** The `ImageID` shifted from Stage 1's `f91b7e10...` after `cargo fmt` line-wrapping in `programs/registry/core/src/types.rs` and clippy `#[must_use]` cleanup in `programs/registry/program/src/lib.rs`. `idl/registry.json` is unchanged.
+
+## 2. Methodology
+
+- **Executor cycles (`cycle_bench` method):** Each guest transition (`ReceiveInput`) is executed directly with `risc0_zkvm::default_executor().execute(env, &bin)` in `programs/registry/program/src/lib.rs` (`tests::measure_cycles_register_and_update`), recording `SessionInfo::cycles()` and `session.segments.len()` per hop.
+- **Live fee receipts:** Each operation is also submitted against a fresh standalone LEZ `v0.4.1` sequencer in `tests/e2e/tests/e2e.rs` (`e2e_full_lifecycle`), recording `FeeReceipt` (`gas_exec`, `gas_stor`, `fee_base`, `tip`, `refund`) from `get_transaction_receipt`.
+
+## 3. On-Chain State Sizes (Borsh)
+
+| State Variant | Size |
+|---|---|
+| `RegistryState::Slot(SlotState)` | `33` bytes |
+| `RegistryState::Entry(Entry)` — typical | `381` bytes |
+| `RegistryState::Entry(Entry)` — all fields at max length | `1,686` bytes |
+
+## 4. zkVM Execution Cycle Counts
+
+Every hop fits in a single segment (`1 seg`). All operations stay well below ~1.2% of the 10M cycle transaction gas cap.
+
+| Operation | Entry Size | Hop 1 (Root) | Hop 2 (Entry PDA) | Hop 3 (Slot PDA) | Total Cycles | Segments | % of 10M Cap |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `Register` (deployer, typical) | `381` B | `29,625` | `38,841` | `14,610` | **`83,076`** | 1 / 1 / 1 | `0.83%` |
+| `Register` (third-party, typical) | `381` B | `33,823` | `43,035` | `14,610` | **`91,468`** | 1 / 1 / 1 | `0.91%` |
+| `Register` (deployer, max-fields) | `1,686` B | `46,266` | `54,153` | `14,610` | **`115,029`** | 1 / 1 / 1 | `1.15%` |
+| `Update` (deployer, typical) | `381` B | `28,674` | `33,680` | — | **`62,354`** | 1 / 1 | `0.62%` |
+| `Update` (third-party, typical) | `381` B | `32,872` | `33,677` | — | **`66,549`** | 1 / 1 | `0.67%` |
+| `Update` (deployer, max-fields) | `1,686` B | `45,336` | `60,038` | — | **`105,374`** | 1 / 1 | `1.05%` |
+
+Third-party calls add ~4.2k cycles on Hop 1 (and Hop 2 for `Register`) because `tp_seed(program_id, author)` hashes an extra 32-byte `AccountId` compared to `dep_seed(program_id)`. Hop 3 (`SetSlot`) is constant at `14,610` cycles regardless of entry size.
+
+## 5. Live Standalone Sequencer Fee Receipts
+
+Measured during `e2e_full_lifecycle` against standalone LEZ `v0.4.1` with an ephemeral `logos-storage-nim` container:
+
+| Transaction | `gas_exec` | `gas_stor` | `fee_base` | `tip` | `refund` |
+|---|---:|---:|---:|---:|---:|
+| `REGISTER_DEPLOYER` | `85,375` | `1,257` | `693,056` | `0` | `170,752` |
+| `REGISTER_THIRD_PARTY` | `93,939` | `1,293` | `761,856` | `0` | `187,880` |
+| `UPDATE_DEPLOYER` | `65,585` | `1,194` | `534,232` | `0` | `131,176` |
+
+## 6. Reproducing Measurements
+
+```bash
+cd lez-registry
+
+# 1. Verify guest binary matches committed ImageID
+./scripts/build-guest.sh --check
+
+# 2. Run zkVM executor cycle counts
+cargo test -p registry_program measure_cycles_register_and_update -j 4 -- --nocapture
+
+# 3. Run standalone E2E suite and print live FeeReceipts
+cargo build -p lez-registry-cli -j 4
+cargo test -p lez-registry-e2e -j 4 -- --ignored --nocapture
+```

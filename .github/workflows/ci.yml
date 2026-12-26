@@ -1,0 +1,182 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RISC0_DOCKER_CONTAINER_TAG: r0.1.91.1
+  LEZ_TAG: v0.4.1
+  SPEL_REV: 2258072f167dbde78ce0d5566bcc5b06ed8b4675
+  RISC0_VERSION: "3.1.0"
+
+jobs:
+  rust-checks:
+    name: Format, Clippy, Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lez-registry
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: lez-registry -> target
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --workspace -- --skip measure_cycles_register_and_update
+
+  idl-check:
+    name: IDL Drift Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+
+      - name: Cache spel binary
+        id: cache-spel
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/spel
+          key: spel-v0.8.1-${{ env.SPEL_REV }}-${{ runner.os }}
+
+      - name: Build spel CLI
+        if: steps.cache-spel.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local/bin
+          git clone https://github.com/logos-co/spel.git /tmp/spel
+          git -C /tmp/spel checkout "${SPEL_REV}"
+          cargo build --release --locked --manifest-path /tmp/spel/Cargo.toml -p spel
+          cp /tmp/spel/target/release/spel ~/.local/bin/spel
+          rm -rf /tmp/spel
+
+      - name: Verify IDL matches idl/registry.json
+        working-directory: lez-registry
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          ./scripts/check-idl.sh
+
+  guest-build-and-e2e:
+    name: Reproducible Guest Build, Cycles & E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: lez-registry -> target
+
+      - name: Cache cargo-risczero and rzup toolchain
+        id: cache-risc0
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.risc0
+            ~/.cargo/bin/rzup
+            ~/.cargo/bin/cargo-risczero
+            ~/.cargo/bin/r0vm
+          key: risc0-${{ env.RISC0_VERSION }}-${{ runner.os }}
+
+      - name: Install cargo-risczero
+        if: steps.cache-risc0.outputs.cache-hit != 'true'
+        run: |
+          curl -L https://risczero.com/install | bash
+          export PATH="$HOME/.risc0/bin:$HOME/.cargo/bin:$PATH"
+          rzup install cargo-risczero "${RISC0_VERSION}"
+          rzup install rust
+          cp "$(command -v rzup)" ~/.cargo/bin/rzup 2>/dev/null || true
+          cp "$(command -v cargo-risczero)" ~/.cargo/bin/cargo-risczero 2>/dev/null || true
+
+      - name: Cache LEZ and SPEL binaries
+        id: cache-lez-tools
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/bin/sequencer_service
+            ~/.local/bin/wallet
+            ~/.local/bin/spel
+          key: lez-${{ env.LEZ_TAG }}-spel-${{ env.SPEL_REV }}-${{ runner.os }}
+
+      - name: Build LEZ standalone sequencer, wallet, and spel
+        if: steps.cache-lez-tools.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libclang-dev clang cmake
+          mkdir -p ~/.local/bin
+
+          git clone --depth 1 --branch "${LEZ_TAG}" https://github.com/logos-blockchain/logos-execution-zone.git /tmp/lez
+          cargo build --release --manifest-path /tmp/lez/Cargo.toml -p sequencer_service --features standalone
+          cargo build --release --manifest-path /tmp/lez/Cargo.toml -p wallet
+          cp /tmp/lez/target/release/sequencer_service ~/.local/bin/sequencer_service
+          cp /tmp/lez/target/release/wallet ~/.local/bin/wallet
+          rm -rf /tmp/lez
+
+          git clone https://github.com/logos-co/spel.git /tmp/spel
+          git -C /tmp/spel checkout "${SPEL_REV}"
+          cargo build --release --locked --manifest-path /tmp/spel/Cargo.toml -p spel
+          cp /tmp/spel/target/release/spel ~/.local/bin/spel
+          rm -rf /tmp/spel
+
+      - name: Reproducible Docker guest build & ImageID check
+        working-directory: lez-registry
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.risc0/bin:$HOME/.cargo/bin:$PATH"
+          ./scripts/build-guest.sh --check
+
+      - name: Measure zkVM cycle counts
+        working-directory: lez-registry
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.risc0/bin:$HOME/.cargo/bin:$PATH"
+          cargo test -p registry_program measure_cycles_register_and_update -- --nocapture
+
+      - name: Build lez-registry CLI
+        working-directory: lez-registry
+        run: cargo build -p lez-registry-cli
+
+      - name: Run standalone E2E suite
+        working-directory: lez-registry
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.risc0/bin:$HOME/.cargo/bin:$PATH"
+          cargo test -p lez-registry-e2e -- --ignored --nocapture
+
+  module-nix:
+    name: Logos Core Module (Nix)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lez-registry
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: DeterminateSystems/nix-installer-action@main
+        with:
+          extra-conf: |
+            extra-substituters = https://cache.nix.logos.co/public https://logos-co.cachix.org
+            extra-trusted-public-keys = public:zaDAOkd+E3cQyFm9J7qejQYd9HoLJc1SJvnk68hNWeI= public:l4HrXgL4nw246+LBh2SOJyhz64BoGegOYLheT/iIAPU= logos-co.cachix.org-1:12K8609ho1pCt0erUQrOrs/KmOuhWq/EhVwhzQRb35E=
+
+      - name: Build and run C++ module tests
+        run: nix build --accept-flake-config --no-link --print-out-paths .#lez-registry-module-tests
+
+      - name: Build portable .lgx package
+        run: nix build --accept-flake-config --no-link --print-out-paths .#lez-registry-module-lgx-portable

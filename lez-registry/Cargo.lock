@@ -3643,6 +3643,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lez-registry-e2e"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "common",
+ "lez-registry-sdk",
+ "registry_core",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "wallet",
+]
+
+[[package]]
 name = "lez-registry-sdk"
 version = "0.1.0"
 dependencies = [
