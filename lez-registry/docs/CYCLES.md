@@ -9,11 +9,11 @@ This document records the zkVM execution cycle counts and live standalone-sequen
 | LEZ version | `v0.4.1` |
 | `risc0-zkvm` | `3.1.0` |
 | `RISC0_DOCKER_CONTAINER_TAG` | `r0.1.91.1` |
-| Committed `ImageID` ([`idl/registry.image-id`](../idl/registry.image-id)) | `4f56d70e93512e73a8361999b8e20d9f020330f356fd13c714ef34f01ebe26c0` |
-| Binary `sha256` (`registry.bin`) | `8126a92dd5b2ae50d685a40caad71d4ac9e76ebbc4615564994dd6ae23456ead` |
+| Committed `ImageID` ([`idl/registry.image-id`](../idl/registry.image-id)) | `be9fbfd3b9726602e84cfd7c13784934f530bd97015277ebd41625115b05d46b` |
+| Binary `sha256` (`registry.bin`) | `d4770d6d3a79f991650adc37b0aa9422b1cdb047dadce1e7be083e345a3785f4` |
 | LEZ transaction gas cap | `10,000,000` cycles |
 
-> **Note:** The `ImageID` shifted from Stage 1's `f91b7e10...` after `cargo fmt` line-wrapping in `programs/registry/core/src/types.rs` and clippy `#[must_use]` cleanup in `programs/registry/program/src/lib.rs`. `idl/registry.json` is unchanged.
+> **Note:** The `ImageID` shifted from Stage 5's `4f56d70e...` after Batch 1 review fixes: enforcing `ts >= entry.updated_at_ms` in `Internal::Apply`, rejecting whitespace-only required strings (`trim().is_empty()`), removing duplicate `fields.validate()` in `Internal::Apply`, and adding `license = "MIT OR Apache-2.0"` to `programs/registry/guest/Cargo.toml`. `idl/registry.json` is unchanged.
 
 ## 2. Methodology
 
@@ -34,12 +34,12 @@ Every hop fits in a single segment (`1 seg`). All operations stay well below ~1.
 
 | Operation | Entry Size | Hop 1 (Root) | Hop 2 (Entry PDA) | Hop 3 (Slot PDA) | Total Cycles | Segments | % of 10M Cap |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `Register` (deployer, typical) | `381` B | `29,625` | `38,841` | `14,610` | **`83,076`** | 1 / 1 / 1 | `0.83%` |
-| `Register` (third-party, typical) | `381` B | `33,823` | `43,035` | `14,610` | **`91,468`** | 1 / 1 / 1 | `0.91%` |
-| `Register` (deployer, max-fields) | `1,686` B | `46,266` | `54,153` | `14,610` | **`115,029`** | 1 / 1 / 1 | `1.15%` |
-| `Update` (deployer, typical) | `381` B | `28,674` | `33,680` | — | **`62,354`** | 1 / 1 | `0.62%` |
-| `Update` (third-party, typical) | `381` B | `32,872` | `33,677` | — | **`66,549`** | 1 / 1 | `0.67%` |
-| `Update` (deployer, max-fields) | `1,686` B | `45,336` | `60,038` | — | **`105,374`** | 1 / 1 | `1.05%` |
+| `Register` (deployer, typical) | `381` B | `29,950` | `38,842` | `14,610` | **`83,402`** | 1 / 1 / 1 | `0.83%` |
+| `Register` (third-party, typical) | `381` B | `34,148` | `43,036` | `14,610` | **`91,794`** | 1 / 1 / 1 | `0.92%` |
+| `Register` (deployer, max-fields) | `1,686` B | `46,819` | `54,173` | `14,610` | **`115,602`** | 1 / 1 / 1 | `1.16%` |
+| `Update` (deployer, typical) | `381` B | `28,999` | `33,431` | — | **`62,430`** | 1 / 1 | `0.62%` |
+| `Update` (third-party, typical) | `381` B | `33,197` | `33,428` | — | **`66,625`** | 1 / 1 | `0.67%` |
+| `Update` (deployer, max-fields) | `1,686` B | `45,889` | `59,781` | — | **`105,670`** | 1 / 1 | `1.06%` |
 
 Third-party calls add ~4.2k cycles on Hop 1 (and Hop 2 for `Register`) because `tp_seed(program_id, author)` hashes an extra 32-byte `AccountId` compared to `dep_seed(program_id)`. Hop 3 (`SetSlot`) is constant at `14,610` cycles regardless of entry size.
 
@@ -62,7 +62,7 @@ cd lez-registry
 ./scripts/build-guest.sh --check
 
 # 2. Run zkVM executor cycle counts
-cargo test -p registry_program measure_cycles_register_and_update -j 4 -- --nocapture
+cargo test -p registry_program measure_cycles_register_and_update -j 4 -- --ignored --nocapture
 
 # 3. Run standalone E2E suite and print live FeeReceipts
 cargo build -p lez-registry-cli -j 4

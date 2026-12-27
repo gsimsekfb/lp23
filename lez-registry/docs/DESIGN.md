@@ -48,6 +48,10 @@ All registry addresses are deterministic PDAs (`AccountId::for_public_pda(regist
 | `build.bin_name` | 128 bytes | No |
 | `claimed_image_id` | 32 bytes (fixed) | No |
 
+Required fields (`name`, `version`, and each element of `tags`) reject empty and whitespace-only strings (`trim().is_empty()`).
+
+**Why other metadata/pointer fields are optional on-chain:** `description`, `idl_cid`, `code_cid`, `source_url`, `commit`, and `build.*` are intentionally permitted to be empty in on-chain validation to support third-party entries (which may not have full build/IDL metadata yet), incremental updates, and the `MissingCid` graceful-degradation state. Complete metadata, resolvable IDLs, and reproducible source claims are enforced at the client/verification level and in the LP-0023 adoption criteria.
+
 ## 2. Message Flows and Authorization Invariants
 
 External messages (`Message` enum) and internal program hops (`Internal` enum) are strictly separated. `handle_raw` dispatches on `input.from_own_program()`.
@@ -61,7 +65,7 @@ External messages (`Message` enum) and internal program hops (`Internal` enum) a
 ### `Message::Update` (2 hops)
 
 1. **Hop 1 — `(signer, REG)`**: requires `is_authorized() && from.is_none()`. Validates fields, derives the entry PDA (`dep_seed` if `signer == program_id`, else `tp_seed`), attaches `try_timestamp_window(ts..ts + 600_000)`, sends `Internal::Apply { ts, fields }`.
-2. **Hop 2 — `(entry_pda, REG)`**: requires `from_own_program()`, `is_authorized()`, existing `RegistryState::Entry`, and `from == (entry.author, REG)`. Preserves `program_id`, `author`, `kind`, `registered_at_ms`, and `slot`; replaces `fields` and sets `updated_at_ms = ts`.
+2. **Hop 2 — `(entry_pda, REG)`**: requires `from_own_program()`, `is_authorized()`, existing `RegistryState::Entry`, `from == (entry.author, REG)`, and monotonic `ts >= entry.updated_at_ms`. Preserves `program_id`, `author`, `kind`, `registered_at_ms`, and `slot`; replaces `fields` (already validated in Hop 1) and sets `updated_at_ms = ts`.
 
 ### Why Unauthorised Deployer Entries Are Impossible by Construction
 

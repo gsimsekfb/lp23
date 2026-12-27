@@ -194,7 +194,7 @@ pub enum Internal {
 }
 
 fn check(name: &'static str, s: &str, max: usize, required: bool) -> Result<(), Error> {
-    if required && s.is_empty() {
+    if required && s.trim().is_empty() {
         return Err(Error::FieldEmpty(name));
     }
     if s.len() > max {
@@ -297,10 +297,21 @@ mod tests {
     fn entry_size_small() {
         let mut f = fields();
         f.name = "n".repeat(MAX_NAME);
+        f.version = "v".repeat(MAX_VERSION);
+        f.author_name = "a".repeat(MAX_AUTHOR_NAME);
         f.description = "d".repeat(MAX_DESCRIPTION);
-        f.tags = vec!["t".repeat(MAX_TAG); MAX_TAGS];
+        f.tags = (0..MAX_TAGS)
+            .map(|i| format!("{i}{}", "t".repeat(MAX_TAG - 1)))
+            .collect();
+        f.idl_cid = "i".repeat(MAX_CID);
+        f.code_cid = "c".repeat(MAX_CID);
         f.source_url = "u".repeat(MAX_SOURCE_URL);
         f.commit = "c".repeat(MAX_COMMIT);
+        f.build = BuildConfig {
+            docker_tag: "r".repeat(MAX_BUILD_FIELD),
+            manifest_path: "m".repeat(MAX_BUILD_FIELD),
+            bin_name: "b".repeat(MAX_BUILD_FIELD),
+        };
         f.validate().unwrap();
         let e = Entry {
             program_id: AccountId::new([0; 32]),
@@ -311,7 +322,7 @@ mod tests {
             updated_at_ms: 0,
             slot: 0,
         };
-        assert!(borsh::to_vec(&e).unwrap().len() < 1400);
+        assert!(borsh::to_vec(&e).unwrap().len() < 1800);
     }
 
     #[test]
@@ -322,6 +333,15 @@ mod tests {
         let mut f = fields();
         f.name.clear();
         assert_eq!(f.validate(), Err(Error::FieldEmpty("name")));
+        let mut f = fields();
+        f.name = "   ".into();
+        assert_eq!(f.validate(), Err(Error::FieldEmpty("name")));
+        let mut f = fields();
+        f.version = " \t\n".into();
+        assert_eq!(f.validate(), Err(Error::FieldEmpty("version")));
+        let mut f = fields();
+        f.tags = vec!["  ".into()];
+        assert_eq!(f.validate(), Err(Error::FieldEmpty("tag")));
         let mut f = fields();
         f.tags = vec!["a".into(); MAX_TAGS + 1];
         assert_eq!(f.validate(), Err(Error::TooManyTags));

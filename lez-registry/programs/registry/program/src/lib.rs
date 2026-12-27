@@ -242,7 +242,11 @@ pub fn handle_internal(input: &ReceiveInput, internal: Internal) -> Response {
                 Some(Actor::new(entry.author, prog)),
                 "only the original author may update"
             );
-            fields.validate().expect("invalid entry fields");
+            assert!(
+                ts >= entry.updated_at_ms,
+                "updated_at_ms cannot move backwards"
+            );
+            // Fields were already validated in Hop 1 (Message::Update).
             entry.fields = fields;
             entry.updated_at_ms = ts;
             Response::set_state(RegistryState::Entry(entry).encode())
@@ -675,6 +679,307 @@ mod tests {
     }
 
     #[test]
+    fn update_same_timestamp_allowed() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let ts = 1_000_000;
+        let pda = Actor::new(dep_pda(&reg, &prog_id), reg);
+        let entry = Entry {
+            program_id: prog_id,
+            author: prog_id,
+            kind: Kind::Deployer,
+            fields: sample_fields("0.1.0"),
+            registered_at_ms: ts,
+            updated_at_ms: ts,
+            slot: 0,
+        };
+        let msg = Internal::Apply {
+            ts,
+            fields: sample_fields("0.2.0"),
+        };
+        let input = ReceiveInput {
+            receiver: pda,
+            from: Some(Actor::new(prog_id, reg)),
+            grants: [pda].into(),
+            pre_state: ActorState::from(RegistryState::Entry(entry).encode()),
+            message: borsh::to_vec(&msg).unwrap(),
+        };
+        let resp = handle_raw(&input);
+        let Some(RegistryState::Entry(updated)) =
+            RegistryState::decode(resp.post_state.as_ref().unwrap().as_ref())
+        else {
+            panic!("expected Entry");
+        };
+        assert_eq!(updated.updated_at_ms, ts);
+        assert_eq!(updated.fields.version, "0.2.0");
+    }
+
+    #[test]
+    #[should_panic(expected = "updated_at_ms cannot move backwards")]
+    fn update_backwards_timestamp_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let pda = Actor::new(dep_pda(&reg, &prog_id), reg);
+        let entry = Entry {
+            program_id: prog_id,
+            author: prog_id,
+            kind: Kind::Deployer,
+            fields: sample_fields("0.1.0"),
+            registered_at_ms: 1_000_000,
+            updated_at_ms: 1_000_500,
+            slot: 0,
+        };
+        let msg = Internal::Apply {
+            ts: 1_000_499,
+            fields: sample_fields("0.2.0"),
+        };
+        let input = ReceiveInput {
+            receiver: pda,
+            from: Some(Actor::new(prog_id, reg)),
+            grants: [pda].into(),
+            pre_state: ActorState::from(RegistryState::Entry(entry).encode()),
+            message: borsh::to_vec(&msg).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[should_panic(expected = "must be an authorized root call")]
+    fn update_unauthorised_root_call_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let msg = Message::update(prog_id, 2000, sample_fields("0.2.0"));
+        let actor = Actor::new(prog_id, reg);
+        let input = ReceiveInput {
+            receiver: actor,
+            from: None,
+            grants: Default::default(),
+            pre_state: ActorState::empty(),
+            message: borsh::to_vec(&msg).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[should_panic(expected = "timestamp overflow")]
+    fn register_timestamp_overflow_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let msg = Message::register(prog_id, 0, u64::MAX, sample_fields("0.1.0"));
+        let _ = handle_raw(&root_input(prog_id, reg, &msg));
+    }
+
+    #[test]
+    #[should_panic(expected = "timestamp overflow")]
+    fn update_timestamp_overflow_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let msg = Message::update(prog_id, u64::MAX, sample_fields("0.2.0"));
+        let _ = handle_raw(&root_input(prog_id, reg, &msg));
+    }
+
+    #[test]
+    #[should_panic(expected = "internal message must come from own program")]
+    fn internal_without_own_program_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let other_prog = AccountId::new([8; 32]);
+        let entry_addr = dep_pda(&reg, &prog_id);
+        let pda = Actor::new(entry_addr, reg);
+        let internal = Internal::SetSlot {
+            entry_address: entry_addr,
+        };
+        let input = ReceiveInput {
+            receiver: pda,
+            from: Some(Actor::new(entry_addr, other_prog)),
+            grants: [pda].into(),
+            pre_state: ActorState::empty(),
+            message: borsh::to_vec(&internal).unwrap(),
+        };
+        let _ = handle_internal(&input, internal);
+    }
+
+    #[test]
+    #[should_panic(expected = "internal message missing PDA seed grant")]
+    fn internal_without_pda_grant_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let pda = Actor::new(dep_pda(&reg, &prog_id), reg);
+        let entry = Entry {
+            program_id: prog_id,
+            author: prog_id,
+            kind: Kind::Deployer,
+            fields: sample_fields("0.1.0"),
+            registered_at_ms: 1000,
+            updated_at_ms: 1000,
+            slot: 0,
+        };
+        let internal = Internal::Create { entry };
+        let input = ReceiveInput {
+            receiver: pda,
+            from: Some(Actor::new(prog_id, reg)),
+            grants: Default::default(),
+            pre_state: ActorState::empty(),
+            message: borsh::to_vec(&internal).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[should_panic]
+    fn internal_create_forged_deployer_kind_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let attacker = AccountId::new([7; 32]);
+        let pda = Actor::new(dep_pda(&reg, &prog_id), reg);
+        let entry = Entry {
+            program_id: prog_id,
+            author: attacker,
+            kind: Kind::Deployer,
+            fields: sample_fields("0.1.0"),
+            registered_at_ms: 1000,
+            updated_at_ms: 1000,
+            slot: 0,
+        };
+        let internal = Internal::Create { entry };
+        let input = ReceiveInput {
+            receiver: pda,
+            from: Some(Actor::new(attacker, reg)),
+            grants: [pda].into(),
+            pre_state: ActorState::empty(),
+            message: borsh::to_vec(&internal).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[should_panic]
+    fn internal_create_forged_third_party_kind_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let pda = Actor::new(tp_pda(&reg, &prog_id, &prog_id), reg);
+        let entry = Entry {
+            program_id: prog_id,
+            author: prog_id,
+            kind: Kind::ThirdParty,
+            fields: sample_fields("0.1.0"),
+            registered_at_ms: 1000,
+            updated_at_ms: 1000,
+            slot: 0,
+        };
+        let internal = Internal::Create { entry };
+        let input = ReceiveInput {
+            receiver: pda,
+            from: Some(Actor::new(prog_id, reg)),
+            grants: [pda].into(),
+            pre_state: ActorState::empty(),
+            message: borsh::to_vec(&internal).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[should_panic(expected = "entry PDA mismatch")]
+    fn internal_create_wrong_pda_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let wrong_pda = Actor::new(AccountId::new([5; 32]), reg);
+        let entry = Entry {
+            program_id: prog_id,
+            author: prog_id,
+            kind: Kind::Deployer,
+            fields: sample_fields("0.1.0"),
+            registered_at_ms: 1000,
+            updated_at_ms: 1000,
+            slot: 0,
+        };
+        let internal = Internal::Create { entry };
+        let input = ReceiveInput {
+            receiver: wrong_pda,
+            from: Some(Actor::new(prog_id, reg)),
+            grants: [wrong_pda].into(),
+            pre_state: ActorState::empty(),
+            message: borsh::to_vec(&internal).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[should_panic(expected = "Create sender mismatch")]
+    fn internal_create_sender_mismatch_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let attacker = AccountId::new([7; 32]);
+        let pda = Actor::new(dep_pda(&reg, &prog_id), reg);
+        let entry = Entry {
+            program_id: prog_id,
+            author: prog_id,
+            kind: Kind::Deployer,
+            fields: sample_fields("0.1.0"),
+            registered_at_ms: 1000,
+            updated_at_ms: 1000,
+            slot: 0,
+        };
+        let internal = Internal::Create { entry };
+        let input = ReceiveInput {
+            receiver: pda,
+            from: Some(Actor::new(attacker, reg)),
+            grants: [pda].into(),
+            pre_state: ActorState::empty(),
+            message: borsh::to_vec(&internal).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[should_panic(expected = "SetSlot sender mismatch")]
+    fn internal_set_slot_sender_mismatch_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let entry_addr = dep_pda(&reg, &prog_id);
+        let attacker = AccountId::new([7; 32]);
+        let slot_actor = Actor::new(slot_pda(&reg, 0), reg);
+        let internal = Internal::SetSlot {
+            entry_address: entry_addr,
+        };
+        let input = ReceiveInput {
+            receiver: slot_actor,
+            from: Some(Actor::new(attacker, reg)),
+            grants: [slot_actor].into(),
+            pre_state: ActorState::empty(),
+            message: borsh::to_vec(&internal).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[should_panic(expected = "entry does not exist")]
+    fn internal_apply_on_slot_pda_refused() {
+        let reg = AccountId::new([9; 32]);
+        let prog_id = AccountId::new([1; 32]);
+        let entry_addr = dep_pda(&reg, &prog_id);
+        let slot_actor = Actor::new(slot_pda(&reg, 0), reg);
+        let internal = Internal::Apply {
+            ts: 2000,
+            fields: sample_fields("0.2.0"),
+        };
+        let input = ReceiveInput {
+            receiver: slot_actor,
+            from: Some(Actor::new(prog_id, reg)),
+            grants: [slot_actor].into(),
+            pre_state: ActorState::from(
+                RegistryState::Slot(SlotState {
+                    entry_address: entry_addr,
+                })
+                .encode(),
+            ),
+            message: borsh::to_vec(&internal).unwrap(),
+        };
+        let _ = handle_raw(&input);
+    }
+
+    #[test]
+    #[ignore = "requires compiled guest binary (./scripts/build-guest.sh)"]
     fn measure_cycles_register_and_update() {
         use lee_core::to_borsh_frame;
         use risc0_zkvm::{default_executor, ExecutorEnv};

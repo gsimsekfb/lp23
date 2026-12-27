@@ -42,7 +42,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --no-deps -- -D warnings
 
       - name: Unit tests
-        run: cargo test --workspace -- --skip measure_cycles_register_and_update
+        run: cargo test --workspace
 
   idl-check:
     name: IDL Drift Check
@@ -148,7 +148,7 @@ jobs:
         working-directory: lez-registry
         run: |
           export PATH="$HOME/.local/bin:$HOME/.risc0/bin:$HOME/.cargo/bin:$PATH"
-          cargo test -p registry_program measure_cycles_register_and_update -- --nocapture
+          cargo test -p registry_program measure_cycles_register_and_update -- --ignored --nocapture
 
       - name: Build lez-registry CLI
         working-directory: lez-registry

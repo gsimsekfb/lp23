@@ -8,7 +8,7 @@ Developers register deployed LEZ programs with bounded metadata, a pointer to th
 
 | Network | Program ID | IDL | ImageID |
 |---|---|---|---|
-| Testnet 0.4 | *TBD — Stage 6 (see `DEPLOYMENTS.md`)* | [`idl/registry.json`](idl/registry.json) | `4f56d70e93512e73a8361999b8e20d9f020330f356fd13c714ef34f01ebe26c0` ([`idl/registry.image-id`](idl/registry.image-id)) |
+| Testnet 0.4 | *TBD — Stage 6 (see `DEPLOYMENTS.md`)* | [`idl/registry.json`](idl/registry.json) | `be9fbfd3b9726602e84cfd7c13784934f530bd97015277ebd41625115b05d46b` ([`idl/registry.image-id`](idl/registry.image-id)) |
 
 ## Repository Layout
 
