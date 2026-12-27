@@ -223,6 +223,191 @@ mod tests {
         assert_eq!(err_json["ok"], false);
         assert_eq!(err_json["error"], "bad_request");
 
+        // Invalid UTF-8 C string -> bad_request
+        let bad_utf8: &[u8] = &[0xff, 0xfe, 0x00];
+        let ptr = unsafe { registry_constants(bad_utf8.as_ptr().cast()) };
+        let utf8_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { registry_free(ptr) };
+        let utf8_json: serde_json::Value = serde_json::from_str(&utf8_str).unwrap();
+        assert_eq!(utf8_json["ok"], false);
+        assert_eq!(utf8_json["error"], "bad_request");
+
+        // Malformed JSON -> bad_request
+        let bad_json_str = unsafe { call_c(registry_constants, "{bad") };
+        let bad_json: serde_json::Value = serde_json::from_str(&bad_json_str).unwrap();
+        assert_eq!(bad_json["ok"], false);
+        assert_eq!(bad_json["error"], "bad_request");
+
+        // Panic recovery via catch_unwind -> backend_error
+        let req = CString::new("{}").unwrap();
+        let panic_ptr = unsafe { call::<EmptyRequest>(req.as_ptr(), |_| panic!("boom")) };
+        let panic_str = unsafe { CStr::from_ptr(panic_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { registry_free(panic_ptr) };
+        let panic_json: serde_json::Value = serde_json::from_str(&panic_str).unwrap();
+        assert_eq!(panic_json["ok"], false);
+        assert_eq!(panic_json["error"], "backend_error");
+
         unsafe { registry_free(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn c_abi_exercises_all_exported_symbols() {
+        let reg_hex = "99".repeat(32);
+        let prog_hex = "11".repeat(32);
+        let signer_hex = "22".repeat(32);
+
+        let derived: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_derive_addresses,
+                &serde_json::json!({
+                    "registryId": reg_hex,
+                    "programId": prog_hex,
+                    "author": signer_hex,
+                    "slot": 0,
+                })
+                .to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(derived["ok"], true);
+
+        let not_found_account = serde_json::json!({
+            "id": prog_hex,
+            "status": "not_found",
+        });
+        let entry: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_decode_entry,
+                &serde_json::json!({
+                    "registryId": reg_hex,
+                    "account": not_found_account,
+                })
+                .to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(entry["ok"], true);
+        assert_eq!(entry["value"]["state"], "empty");
+
+        let slot: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_decode_slot,
+                &serde_json::json!({
+                    "registryId": reg_hex,
+                    "account": not_found_account,
+                })
+                .to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(slot["ok"], true);
+        assert_eq!(slot["value"]["state"], "empty");
+
+        let header: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_decode_header,
+                &serde_json::json!({ "account": not_found_account }).to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(header["ok"], true);
+        assert_eq!(header["value"]["deployed"], false);
+
+        let clock: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_decode_clock,
+                &serde_json::json!({ "nowMs": 1_700_000_000_000u64 }).to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(clock["ok"], true);
+        assert!(clock["value"]["recommendedTimestampMs"].is_u64());
+
+        let idl: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_parse_idl,
+                &serde_json::json!({ "rawJson": "{}" }).to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(idl["ok"], true);
+        assert_eq!(idl["value"]["available"], false);
+
+        let search: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_search_entries,
+                &serde_json::json!({
+                    "entries": [{"name": "alpha", "tags": ["defi"]}],
+                    "tag": "DEFI",
+                })
+                .to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(search["ok"], true);
+        assert_eq!(search["value"]["entries"].as_array().unwrap().len(), 1);
+
+        let fields = serde_json::json!({
+            "name": "demo",
+            "version": "0.1.0",
+            "authorName": "alice",
+            "description": "d",
+            "tags": ["defi"],
+            "idlCid": "",
+            "idlSha256": "",
+            "codeCid": "",
+            "sourceUrl": "",
+            "commit": "",
+            "build": { "dockerTag": "", "manifestPath": "", "binName": "" },
+            "claimedImageId": ""
+        });
+
+        let plan_reg: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_plan_register,
+                &serde_json::json!({
+                    "registryId": reg_hex,
+                    "programId": prog_hex,
+                    "signer": prog_hex,
+                    "slot": 0,
+                    "ts": 1000,
+                    "fields": fields,
+                })
+                .to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(plan_reg["ok"], true);
+        assert_eq!(plan_reg["value"]["kind"], "deployer");
+
+        let plan_upd: serde_json::Value = serde_json::from_str(unsafe {
+            &call_c(
+                registry_plan_update,
+                &serde_json::json!({
+                    "registryId": reg_hex,
+                    "programId": prog_hex,
+                    "signer": signer_hex,
+                    "ts": 2000,
+                    "fields": fields,
+                })
+                .to_string(),
+            )
+        })
+        .unwrap();
+        assert_eq!(plan_upd["ok"], true);
+        assert_eq!(plan_upd["value"]["kind"], "third_party");
+    }
+
+    #[test]
+    fn committed_header_matches_generated_header() {
+        let generated = include_str!(concat!(env!("OUT_DIR"), "/registry_ffi.h"));
+        let committed = include_str!("../include/registry_ffi.h");
+        assert_eq!(
+            committed, generated,
+            "crates/ffi/include/registry_ffi.h drifted from generated cbindgen header"
+        );
     }
 }

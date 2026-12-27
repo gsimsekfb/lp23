@@ -70,27 +70,4 @@ bool parseLezAccount(const std::string& raw, nlohmann::json& out) {
     return true;
 }
 
-std::string actorStateHex(const nlohmann::json& account, const std::string& program_id_hex) {
-    if (!account.is_object() || program_id_hex.size() != 64 || !isHexString(program_id_hex)) {
-        return {};
-    }
-    const auto states = account.find("actor_states");
-    if (states == account.end() || !states->is_array()) return {};
-
-    const std::string wanted = lowercase(program_id_hex);
-    for (const auto& entry : *states) {
-        if (!entry.is_object()) continue;
-        const auto program = entry.find("program");
-        const auto data = entry.find("data");
-        if (program == entry.end() || !program->is_string()
-            || data == entry.end() || !data->is_string()) {
-            continue;
-        }
-        if (lowercase(program->get<std::string>()) == wanted) {
-            return lowercase(data->get<std::string>());
-        }
-    }
-    return {};
-}
-
 }  // namespace registry_module::detail

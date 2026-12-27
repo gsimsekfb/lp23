@@ -184,13 +184,15 @@ C++/QML/Logos applications call the universal module API, where every method ret
 
 | Method | Signature | Description |
 |---|---|---|
-| `programInfo` | `programInfo()` | Registry deployment header & storage availability |
-| `resolve` | `resolve(program_id)` | Header, deployer entry, third-party entries, and IDL (degrades gracefully if `storage_module` is absent) |
+| `configure` | `configure(registry_program_id)` | Persist and activate the registry program ID in module storage |
+| `programInfo` | `programInfo()` | Registry deployment header, sequencer fingerprint & storage availability |
+| `resolve` | `resolve(program_id)` | O(1) header, deployer entry, local verification, and IDL (degrades gracefully if `storage_module` is absent) |
+| `thirdPartyEntries` | `thirdPartyEntries(program_id)` | Enumerate community third-party entries for `program_id` |
 | `getEntry` | `getEntry(program_id, author)` | Deployer entry if `author == ""`, else third-party entry |
 | `list` | `list()` | All entries across contiguous slots `0..first_empty` |
-| `search` | `search(query, author, tag)` | Case-insensitive client-side filtering |
+| `search` | `search(query, author, tag)` | Case-insensitive client-side filtering (exact match for `tag`) |
 | `fetchIdl` | `fetchIdl(cid, expected_sha256_hex)` | Fetch & validate SPEL v2 IDL from `storage_module` |
-| `registerEntry` | `registerEntry(request_json, fee_payer_id)` | Build, submit, and retry once on slot race |
-| `update` | `update(request_json, fee_payer_id)` | Update an existing entry owned by `signer` |
+| `registerEntry` | `registerEntry(request_json, fee_payer_id)` | Validate, upload optional inline `idlJson`, submit, and retry once on slot race |
+| `update` | `update(request_json, fee_payer_id)` | Validate, upload optional inline `idlJson` (replacing prior `idlCid`), and submit update |
 
 Note: `registerEntry` avoids the C++ reserved keyword `register`.

@@ -17,6 +17,8 @@ logos_module(
     SOURCES
         src/registry_module_impl.h
         src/registry_module_impl.cpp
+        src/registry_service.h
+        src/registry_service.cpp
         src/registry_account_read.h
         src/registry_account_read.cpp
         src/registry_transaction.h

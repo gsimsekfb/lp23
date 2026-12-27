@@ -1,13 +1,13 @@
-use std::{fs, path::Path};
+use std::path::PathBuf;
 
 fn main() {
     let crate_dir =
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by cargo");
-    let include_dir = Path::new(&crate_dir).join("include");
-    fs::create_dir_all(&include_dir).expect("create include directory");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set by cargo"));
     cbindgen::generate(&crate_dir)
         .expect("cbindgen")
-        .write_to_file(include_dir.join("registry_ffi.h"));
+        .write_to_file(out_dir.join("registry_ffi.h"));
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=cbindgen.toml");
+    println!("cargo:rerun-if-changed=Cargo.toml");
 }

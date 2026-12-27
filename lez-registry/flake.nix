@@ -41,14 +41,20 @@
           rustToolchain = pkgs.rust-bin.stable."1.94.0".default;
           craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
 
-          # Include Cargo sources plus crates/ffi/cbindgen.toml (for build.rs)
+          # Include Cargo sources plus crates/ffi/cbindgen.toml (for build.rs),
+          # crates/ffi/include/registry_ffi.h (for header drift test),
+          # idl/registry.json (for FFI parse_idl test),
           # and scripts/localnet-sequencer.json (for tests/e2e include_str!).
           cbindgenFilter = path: _type: builtins.match ".*cbindgen\\.toml$" path != null;
+          ffiHeaderFilter = path: _type: builtins.match ".*registry_ffi\\.h$" path != null;
+          idlJsonFilter = path: _type: builtins.match ".*/idl/registry\\.json$" path != null;
           localnetJsonFilter = path: _type: builtins.match ".*localnet-sequencer\\.json$" path != null;
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
             filter = path: type:
               (cbindgenFilter path type)
+              || (ffiHeaderFilter path type)
+              || (idlJsonFilter path type)
               || (localnetJsonFilter path type)
               || (craneLib.filterCargoSources path type);
           };
@@ -67,6 +73,7 @@
             commonArgs
             // {
               inherit cargoArtifacts;
+              doCheck = true;
               postInstall =
                 ''
                   mkdir -p $out/include
@@ -98,7 +105,7 @@
         };
         tests = {
           dir = ./modules/registry_module/tests;
-          mockCLibs = [ "registry_ffi" ];
+          mockCLibs = [ ];
         };
       };
 

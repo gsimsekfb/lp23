@@ -526,11 +526,23 @@ fn idl_unavailable(kind: &str, detail: impl Into<String>, sha256_hex: Option<Str
     out
 }
 
+/// Maximum allowed IDL payload size in bytes (4 MiB, matching `lez-registry-sdk`).
+pub(crate) const MAX_IDL_BYTES: usize = 4 * 1024 * 1024;
+
 pub fn parse_idl(req: ParseIdlRequest) -> ApiResult {
     let bytes = if let Some(chunks) = req.base64_chunks {
+        const MAX_B64_CHUNK_LEN: usize = (MAX_IDL_BYTES / 3 + 2) * 4;
         let mut combined = Vec::new();
         for chunk in chunks {
-            let decoded = match BASE64.decode(chunk.trim()) {
+            let trimmed = chunk.trim();
+            if trimmed.len() > MAX_B64_CHUNK_LEN {
+                return Ok(idl_unavailable(
+                    "fetch_failed",
+                    format!("IDL exceeds max size ({MAX_IDL_BYTES} bytes)"),
+                    None,
+                ));
+            }
+            let decoded = match BASE64.decode(trimmed) {
                 Ok(b) => b,
                 Err(e) => {
                     return Ok(idl_unavailable(
@@ -540,10 +552,24 @@ pub fn parse_idl(req: ParseIdlRequest) -> ApiResult {
                     ));
                 }
             };
+            if combined.len().saturating_add(decoded.len()) > MAX_IDL_BYTES {
+                return Ok(idl_unavailable(
+                    "fetch_failed",
+                    format!("IDL exceeds max size ({MAX_IDL_BYTES} bytes)"),
+                    None,
+                ));
+            }
             combined.extend_from_slice(&decoded);
         }
         combined
     } else if let Some(raw) = req.raw_json {
+        if raw.len() > MAX_IDL_BYTES {
+            return Ok(idl_unavailable(
+                "fetch_failed",
+                format!("IDL exceeds max size ({MAX_IDL_BYTES} bytes)"),
+                None,
+            ));
+        }
         raw.into_bytes()
     } else {
         return Ok(idl_unavailable(
@@ -603,7 +629,7 @@ pub fn parse_idl(req: ParseIdlRequest) -> ApiResult {
 }
 
 fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    haystack.to_ascii_lowercase().contains(needle_lower)
+    haystack.to_lowercase().contains(needle_lower)
 }
 
 fn json_str_field<'a>(obj: &'a Value, key: &str) -> &'a str {
@@ -616,25 +642,25 @@ pub fn search_entries(req: SearchEntriesRequest) -> ApiResult {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_lowercase);
     let author_q = req
         .author
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_lowercase);
     let tag_q = req
         .tag
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_lowercase);
 
     let filtered: Vec<Value> = req
         .entries
         .into_iter()
         .filter(|entry| {
-            let tags_match = |needle: &str| {
+            let tags_contain = |needle: &str| {
                 entry
                     .get("tags")
                     .and_then(Value::as_array)
@@ -642,6 +668,16 @@ pub fn search_entries(req: SearchEntriesRequest) -> ApiResult {
                         tags.iter()
                             .filter_map(Value::as_str)
                             .any(|t| contains_ci(t, needle))
+                    })
+            };
+            let tags_exact = |needle: &str| {
+                entry
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tags| {
+                        tags.iter()
+                            .filter_map(Value::as_str)
+                            .any(|t| t.to_lowercase() == needle)
                     })
             };
 
@@ -653,7 +689,7 @@ pub fn search_entries(req: SearchEntriesRequest) -> ApiResult {
                     || contains_ci(json_str_field(entry, "authorHex"), q)
                     || contains_ci(json_str_field(entry, "programId"), q)
                     || contains_ci(json_str_field(entry, "programIdHex"), q)
-                    || tags_match(q);
+                    || tags_contain(q);
                 if !matches_text {
                     return false;
                 }
@@ -667,7 +703,7 @@ pub fn search_entries(req: SearchEntriesRequest) -> ApiResult {
                 }
             }
             if let Some(ref q) = tag_q {
-                if !tags_match(q) {
+                if !tags_exact(q) {
                     return false;
                 }
             }
@@ -1032,6 +1068,35 @@ mod tests {
     }
 
     #[test]
+    fn parse_idl_rejects_oversized_payload() {
+        let too_big_raw = "x".repeat(MAX_IDL_BYTES + 1);
+        let raw_res = parse_idl(ParseIdlRequest {
+            raw_json: Some(too_big_raw),
+            base64_chunks: None,
+            expected_sha256_hex: None,
+        })
+        .unwrap();
+        assert_eq!(raw_res["available"], false);
+        assert_eq!(raw_res["reason"]["kind"], "fetch_failed");
+
+        let chunk = BASE64.encode(vec![b'a'; 1024 * 1024]);
+        let chunks_res = parse_idl(ParseIdlRequest {
+            raw_json: None,
+            base64_chunks: Some(vec![
+                chunk.clone(),
+                chunk.clone(),
+                chunk.clone(),
+                chunk.clone(),
+                BASE64.encode(*b"b"),
+            ]),
+            expected_sha256_hex: None,
+        })
+        .unwrap();
+        assert_eq!(chunks_res["available"], false);
+        assert_eq!(chunks_res["reason"]["kind"], "fetch_failed");
+    }
+
+    #[test]
     fn search_entries_filters_case_insensitively() {
         let entries = vec![
             json!({
@@ -1045,7 +1110,7 @@ mod tests {
                 "tags": ["DeFi", "swap"]
             }),
             json!({
-                "name": "token",
+                "name": "Éclair token",
                 "description": "fungible",
                 "authorName": "Alice",
                 "author": "alice58",
@@ -1067,14 +1132,35 @@ mod tests {
         assert_eq!(by_text["entries"][0]["name"], "amm-pool");
 
         let by_author_tag = search_entries(SearchEntriesRequest {
-            entries,
+            entries: entries.clone(),
             text: None,
             author: Some("alice".into()),
-            tag: Some("ASSET".into()),
+            tag: Some("ASSETS".into()),
         })
         .unwrap();
         assert_eq!(by_author_tag["entries"].as_array().unwrap().len(), 1);
-        assert_eq!(by_author_tag["entries"][0]["name"], "token");
+        assert_eq!(by_author_tag["entries"][0]["name"], "Éclair token");
+
+        // Exact tag match: "ASSET" must NOT match "assets"
+        let partial_tag = search_entries(SearchEntriesRequest {
+            entries: entries.clone(),
+            text: None,
+            author: None,
+            tag: Some("ASSET".into()),
+        })
+        .unwrap();
+        assert_eq!(partial_tag["entries"].as_array().unwrap().len(), 0);
+
+        // Unicode case folding
+        let by_unicode = search_entries(SearchEntriesRequest {
+            entries,
+            text: Some("éclair".into()),
+            author: None,
+            tag: None,
+        })
+        .unwrap();
+        assert_eq!(by_unicode["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(by_unicode["entries"][0]["name"], "Éclair token");
     }
 
     #[test]

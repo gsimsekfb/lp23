@@ -5,7 +5,6 @@
 #include <logos_test.h>
 #include <nlohmann/json.hpp>
 
-using registry_module::detail::actorStateHex;
 using registry_module::detail::parseLezAccount;
 
 namespace {
@@ -48,19 +47,4 @@ LOGOS_TEST(account_read_rejects_malformed_shapes) {
     nlohmann::json account;
     LOGOS_ASSERT_FALSE(parseLezAccount("not json", account));
     LOGOS_ASSERT_FALSE(parseLezAccount("", account));
-}
-
-LOGOS_TEST(actor_state_picks_requested_program) {
-    nlohmann::json account;
-    LOGOS_ASSERT_TRUE(parseLezAccount(
-        nlohmann::json{
-            {"nonce", "1"},
-            {"actor_states",
-             {{{"program", REG}, {"data", "01"}},
-              {{"program", LOADER}, {"data", "00ff"}}}},
-        }.dump(),
-        account));
-    LOGOS_ASSERT_EQ(actorStateHex(account, LOADER), std::string("00ff"));
-    LOGOS_ASSERT_EQ(actorStateHex(account, std::string(64, 'A')), std::string("01"));
-    LOGOS_ASSERT_EQ(actorStateHex(account, std::string(64, 'c')), std::string());
 }

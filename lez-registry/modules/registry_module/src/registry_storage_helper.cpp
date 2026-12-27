@@ -28,10 +28,31 @@ std::int64_t jsonInt64(const json& obj, const char* key, std::int64_t fallback =
 
 }  // namespace
 
-void StorageSessionTracker::beginDownload(const std::string& session_id) {
-    if (session_id.empty()) return;
+DownloadHandle StorageSessionTracker::beginDownload(const std::string& session_id) {
+    if (session_id.empty()) return {};
     std::lock_guard<std::mutex> lock(mutex_);
-    downloads_[session_id] = PendingDownload{};
+    const auto it = downloads_.find(session_id);
+    if (it != downloads_.end() && it->second && !it->second->done) {
+        return {session_id, it->second, false};
+    }
+    auto state = std::make_shared<DownloadState>();
+    downloads_[session_id] = state;
+    return {session_id, std::move(state), true};
+}
+
+DownloadHandle StorageSessionTracker::rebindDownload(const DownloadHandle& handle,
+                                                     const std::string& new_session_id) {
+    if (!handle.state || !handle.isLeader || new_session_id.empty() ||
+        new_session_id == handle.sessionId) {
+        return handle;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto old_it = downloads_.find(handle.sessionId);
+    if (old_it != downloads_.end() && old_it->second == handle.state) {
+        downloads_.erase(old_it);
+    }
+    downloads_[new_session_id] = handle.state;
+    return {new_session_id, handle.state, true};
 }
 
 void StorageSessionTracker::onDownloadProgress(const std::string& payload_json) {
@@ -42,19 +63,33 @@ void StorageSessionTracker::onDownloadProgress(const std::string& payload_json) 
 
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = downloads_.find(session_id);
-    if (it == downloads_.end() || it->second.done) return;
+    if (it == downloads_.end() || !it->second || it->second->done) return;
 
     if (!jsonBool(payload, "success", true)) {
-        it->second.done = true;
-        it->second.success = false;
-        it->second.error = jsonString(payload, "error");
+        it->second->done = true;
+        it->second->success = false;
+        it->second->error = jsonString(payload, "error");
+        if (it->second->error.empty()) {
+            it->second->error = "storage_download_failed";
+        }
         cv_.notify_all();
         return;
     }
 
     const std::string chunk = jsonString(payload, "chunk");
     if (!chunk.empty()) {
-        it->second.chunks.push_back(chunk);
+        if (chunk.size() > maxDownloadBase64Bytes_ ||
+            it->second->totalBase64Bytes > maxDownloadBase64Bytes_ - chunk.size()) {
+            it->second->done = true;
+            it->second->success = false;
+            it->second->overflowed = true;
+            it->second->error = "storage_download_too_large";
+            it->second->chunks.clear();
+            cv_.notify_all();
+            return;
+        }
+        it->second->totalBase64Bytes += chunk.size();
+        it->second->chunks.push_back(chunk);
     }
 }
 
@@ -66,51 +101,69 @@ void StorageSessionTracker::onDownloadDone(const std::string& payload_json) {
 
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = downloads_.find(session_id);
-    if (it == downloads_.end()) return;
+    if (it == downloads_.end() || !it->second || it->second->done) return;
 
-    it->second.done = true;
-    it->second.success = jsonBool(payload, "success", false);
-    if (!it->second.success) {
-        it->second.error = jsonString(payload, "error");
-        if (it->second.error.empty()) {
-            it->second.error = "storage_download_failed";
+    it->second->done = true;
+    it->second->success = jsonBool(payload, "success", false);
+    if (!it->second->success) {
+        it->second->error = jsonString(payload, "error");
+        if (it->second->error.empty()) {
+            it->second->error = "storage_download_failed";
         }
     }
     cv_.notify_all();
 }
 
-DownloadResult StorageSessionTracker::waitDownload(const std::string& session_id,
+DownloadResult StorageSessionTracker::waitDownload(const DownloadHandle& handle,
                                                    std::chrono::milliseconds timeout) {
-    std::unique_lock<std::mutex> lock(mutex_);
-    const auto ready = cv_.wait_for(lock, timeout, [&]() {
-        const auto it = downloads_.find(session_id);
-        return it == downloads_.end() || it->second.done;
-    });
-
     DownloadResult result;
-    const auto it = downloads_.find(session_id);
-    if (!ready) {
-        if (it != downloads_.end()) downloads_.erase(it);
-        result.timedOut = true;
-        result.error = "storage_download_timeout";
-        return result;
-    }
-    if (it == downloads_.end()) {
+    if (!handle.state) {
         result.error = "storage_session_missing";
         return result;
     }
 
+    std::unique_lock<std::mutex> lock(mutex_);
+    const auto ready = cv_.wait_for(lock, timeout, [&]() { return handle.state->done; });
+
+    const auto it = downloads_.find(handle.sessionId);
+    if (!ready) {
+        result.timedOut = true;
+        result.error = "storage_download_timeout";
+        if (handle.isLeader) {
+            handle.state->done = true;
+            handle.state->success = false;
+            handle.state->error = "storage_download_timeout";
+            if (it != downloads_.end() && it->second == handle.state) {
+                downloads_.erase(it);
+            }
+            cv_.notify_all();
+        }
+        return result;
+    }
+
     result.completed = true;
-    result.success = it->second.success;
-    result.base64Chunks = std::move(it->second.chunks);
-    result.error = std::move(it->second.error);
-    downloads_.erase(it);
+    result.success = handle.state->success;
+    result.overflowed = handle.state->overflowed;
+    result.base64Chunks = handle.state->chunks;
+    result.error = handle.state->error;
+    if (it != downloads_.end() && it->second == handle.state) {
+        downloads_.erase(it);
+    }
     return result;
 }
 
-void StorageSessionTracker::cancelDownload(const std::string& session_id) {
+void StorageSessionTracker::cancelDownload(const DownloadHandle& handle) {
+    if (!handle.state || !handle.isLeader) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    downloads_.erase(session_id);
+    handle.state->done = true;
+    handle.state->success = false;
+    if (handle.state->error.empty()) {
+        handle.state->error = "storage_download_cancelled";
+    }
+    const auto it = downloads_.find(handle.sessionId);
+    if (it != downloads_.end() && it->second == handle.state) {
+        downloads_.erase(it);
+    }
     cv_.notify_all();
 }
 
@@ -174,6 +227,25 @@ UploadChunkResult StorageSessionTracker::waitUploadChunk(const std::string& sess
 void StorageSessionTracker::cancelUpload(const std::string& session_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     uploads_.erase(session_id);
+    cv_.notify_all();
+}
+
+void StorageSessionTracker::cancelAll() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& [_, state] : downloads_) {
+        if (state && !state->done) {
+            state->done = true;
+            state->success = false;
+            state->error = "module_unloading";
+        }
+    }
+    downloads_.clear();
+    for (auto& [_, upload] : uploads_) {
+        upload.done = true;
+        upload.success = false;
+        upload.error = "module_unloading";
+    }
+    uploads_.clear();
     cv_.notify_all();
 }
 

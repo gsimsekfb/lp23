@@ -35,7 +35,7 @@
       };
       tests = {
         dir = ./tests;
-        mockCLibs = [ "registry_ffi" ];
+        mockCLibs = [ ];
       };
     };
 }

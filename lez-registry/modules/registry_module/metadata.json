@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "type": "core",
   "interface": "universal",
+  "concurrency": "multi",
   "category": "blockchain",
   "description": "Universal Logos core module for the LEZ Program Registry (resolve, lookup, list, search, IDL fetch, register, update)",
   "main": "lez_registry_module_plugin",
