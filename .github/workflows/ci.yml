@@ -150,6 +150,12 @@ jobs:
           export PATH="$HOME/.local/bin:$HOME/.risc0/bin:$HOME/.cargo/bin:$PATH"
           cargo test -p registry_program measure_cycles_register_and_update -- --ignored --nocapture
 
+      - name: Verify SDK ImageID matches rebuilt guest binary
+        working-directory: lez-registry
+        run: |
+          export PATH="$HOME/.local/bin:$HOME/.risc0/bin:$HOME/.cargo/bin:$PATH"
+          cargo test -p lez-registry-sdk compute_image_id_matches_stage1_guest_if_present -- --ignored
+
       - name: Build lez-registry CLI
         working-directory: lez-registry
         run: cargo build -p lez-registry-cli

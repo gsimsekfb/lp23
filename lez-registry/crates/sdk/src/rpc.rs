@@ -152,6 +152,9 @@ pub async fn read_clock<R: SequencerRpc + ?Sized>(rpc: &R) -> Result<Option<Cloc
 /// `clock_ts` directly; on genesis (`clock_ts == 0`) or idle localnets (where no blocks have been
 /// produced recently), we use `now_ms.saturating_sub(30_000).max(clock_ts)` so the next block's
 /// wall-clock timestamp lands comfortably inside the 10-minute window.
+///
+/// Assumes the client machine's local wall clock is synchronized within `TS_WINDOW_MS / 2`
+/// (5 minutes) of the sequencer's clock on active chains.
 #[must_use]
 pub fn recommended_timestamp_ms(clock: Option<ClockAccountData>, now_ms: u64) -> u64 {
     let clock_ts = clock.map_or(0, |c| c.timestamp);

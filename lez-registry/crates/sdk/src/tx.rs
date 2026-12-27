@@ -1,8 +1,8 @@
 //! Transaction builders and submission helpers for `Register` and `Update`.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
 
-use common::HashType;
+use common::{block::TransactionReceipt, HashType};
 use lee_core::account::AccountId;
 use registry_core::{
     seeds::{dep_pda, slot_pda, tp_pda},
@@ -14,16 +14,33 @@ use wallet::{AccountIdentity, AccountMention, ExecutionFailureKind, WalletCore};
 use crate::{
     client::RegistryClient,
     error::{Result, SdkError},
-    rpc::SequencerRpc,
+    rpc::{SequencerHttpClient, SequencerRpc},
     storage::StorageClient,
 };
 
 /// Wallet handle over the LEZ sequencer RPC client.
 pub type LezWallet = WalletCore<SequencerClient>;
 
+/// Opens the wallet configured by `LEE_WALLET_HOME_DIR` / `LEE_WALLET_PASSWORD` bound to `rpc`
+/// so wallet queries/submissions share the exact sequencer endpoint as [`RegistryClient`].
+pub fn open_wallet_with_client(rpc: &SequencerHttpClient) -> Result<LezWallet> {
+    WalletCore::from_env_with_client(rpc.inner().clone())
+        .map_err(|e| SdkError::Wallet(format!("failed to open wallet: {e:#}")))
+}
+
 /// Opens the wallet configured by `LEE_WALLET_HOME_DIR` / `LEE_WALLET_PASSWORD`
 /// (same environment variables as `wallet` and `spel`).
+///
+/// Honors `LEZ_SEQUENCER_URL` if set and non-empty so transactions are submitted to the same
+/// sequencer endpoint as `RegistryClient`.
 pub fn open_wallet_from_env() -> Result<LezWallet> {
+    if let Ok(url) = std::env::var("LEZ_SEQUENCER_URL") {
+        let trimmed = url.trim();
+        if !trimmed.is_empty() {
+            let rpc = SequencerHttpClient::new(trimmed)?;
+            return open_wallet_with_client(&rpc);
+        }
+    }
     let config_path = wallet::utils::fetch_config_path()
         .map_err(|e| SdkError::Wallet(format!("failed to locate wallet config: {e:#}")))?;
     let storage_path = wallet::utils::fetch_persistent_storage_path()
@@ -155,6 +172,22 @@ pub struct UpdateReceipt {
 }
 
 impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
+    async fn wait_for_receipt(&self, tx_hash: HashType) -> Result<TransactionReceipt> {
+        const MAX_ATTEMPTS: usize = 10;
+        const POLL_INTERVAL: Duration = Duration::from_millis(200);
+        for attempt in 0..MAX_ATTEMPTS {
+            if let Some(receipt) = self.rpc().get_transaction_receipt(tx_hash).await? {
+                return Ok(receipt);
+            }
+            if attempt + 1 < MAX_ATTEMPTS {
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        }
+        Err(SdkError::Rpc(format!(
+            "transaction receipt for {tx_hash} unavailable after {MAX_ATTEMPTS} attempts"
+        )))
+    }
+
     /// Registers `program_id` in the first available slot, reading the clock for `ts` and
     /// retrying once if the chosen slot was claimed concurrently before inclusion.
     pub async fn register(
@@ -204,11 +237,13 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
                 Err(ExecutionFailureKind::SimulatedRevert(reason)) => {
                     if attempt == 0
                         && (reason.contains("slot already occupied")
-                            || self.get_slot(slot).await?.is_some())
+                            || (self.get_slot(slot).await?.is_some()
+                                && self.get_entry_at(entry_address).await?.is_none()))
                     {
-                        slot = self
-                            .find_next_empty_slot_from(slot.saturating_add(1))
-                            .await?;
+                        let next_start = slot
+                            .checked_add(1)
+                            .ok_or_else(|| SdkError::Validation("slot space exhausted".into()))?;
+                        slot = self.find_next_empty_slot_from(next_start).await?;
                         continue;
                     }
                     return Err(SdkError::TxRefused(reason));
@@ -221,20 +256,23 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
                 .await
                 .map_err(|e| SdkError::Wallet(format!("polling tx {tx_hash}: {e:#}")))?;
 
-            if let Some(receipt) = self.rpc().get_transaction_receipt(tx_hash).await? {
-                if !receipt.success {
-                    if attempt == 0 && self.get_slot(slot).await?.is_some() {
-                        slot = self
-                            .find_next_empty_slot_from(slot.saturating_add(1))
-                            .await?;
-                        continue;
-                    }
-                    return Err(SdkError::TxReverted {
-                        tx_hash: tx_hash.to_string(),
-                        block_id,
-                        reason: "transaction reverted on block inclusion".into(),
-                    });
+            let receipt = self.wait_for_receipt(tx_hash).await?;
+            if !receipt.success {
+                if attempt == 0
+                    && self.get_slot(slot).await?.is_some()
+                    && self.get_entry_at(entry_address).await?.is_none()
+                {
+                    let next_start = slot
+                        .checked_add(1)
+                        .ok_or_else(|| SdkError::Validation("slot space exhausted".into()))?;
+                    slot = self.find_next_empty_slot_from(next_start).await?;
+                    continue;
                 }
+                return Err(SdkError::TxReverted {
+                    tx_hash: tx_hash.to_string(),
+                    block_id,
+                    reason: "transaction reverted on block inclusion".into(),
+                });
             }
 
             return Ok(RegisterReceipt {
@@ -284,14 +322,13 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
             .await
             .map_err(|e| SdkError::Wallet(format!("polling tx {tx_hash}: {e:#}")))?;
 
-        if let Some(receipt) = self.rpc().get_transaction_receipt(tx_hash).await? {
-            if !receipt.success {
-                return Err(SdkError::TxReverted {
-                    tx_hash: tx_hash.to_string(),
-                    block_id,
-                    reason: "transaction reverted on block inclusion".into(),
-                });
-            }
+        let receipt = self.wait_for_receipt(tx_hash).await?;
+        if !receipt.success {
+            return Err(SdkError::TxReverted {
+                tx_hash: tx_hash.to_string(),
+                block_id,
+                reason: "transaction reverted on block inclusion".into(),
+            });
         }
 
         Ok(UpdateReceipt {

@@ -86,23 +86,57 @@ pub struct VerifiedStore {
 
 impl VerifiedStore {
     /// Returns the default store path:
-    /// `$XDG_CONFIG_HOME/lez-registry/verified.json` or `$HOME/.config/lez-registry/verified.json`.
+    /// - `$XDG_CONFIG_HOME/lez-registry/verified.json` if set and non-empty
+    /// - On Windows: `$APPDATA/lez-registry/verified.json` or `$USERPROFILE/.config/lez-registry/verified.json`
+    /// - Otherwise: `$HOME/.config/lez-registry/verified.json`
     pub fn default_path() -> Result<PathBuf> {
-        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return Ok(PathBuf::from(trimmed)
+        let xdg = std::env::var("XDG_CONFIG_HOME").ok();
+        let home = std::env::var("HOME").ok();
+        let appdata = std::env::var("APPDATA").ok();
+        let userprofile = std::env::var("USERPROFILE").ok();
+        Self::default_path_from(
+            xdg.as_deref(),
+            home.as_deref(),
+            appdata.as_deref(),
+            userprofile.as_deref(),
+            cfg!(windows),
+        )
+    }
+
+    fn default_path_from(
+        xdg: Option<&str>,
+        home: Option<&str>,
+        appdata: Option<&str>,
+        userprofile: Option<&str>,
+        is_windows: bool,
+    ) -> Result<PathBuf> {
+        if let Some(dir) = xdg.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(PathBuf::from(dir)
+                .join("lez-registry")
+                .join("verified.json"));
+        }
+        if is_windows {
+            if let Some(dir) = appdata.map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok(PathBuf::from(dir)
+                    .join("lez-registry")
+                    .join("verified.json"));
+            }
+            if let Some(dir) = userprofile.map(str::trim).filter(|s| !s.is_empty()) {
+                return Ok(PathBuf::from(dir)
+                    .join(".config")
                     .join("lez-registry")
                     .join("verified.json"));
             }
         }
-        let home = std::env::var("HOME").map_err(|_| {
-            SdkError::Verify("neither XDG_CONFIG_HOME nor HOME is set for verified.json".into())
-        })?;
-        Ok(PathBuf::from(home)
-            .join(".config")
-            .join("lez-registry")
-            .join("verified.json"))
+        if let Some(dir) = home.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(PathBuf::from(dir)
+                .join(".config")
+                .join("lez-registry")
+                .join("verified.json"));
+        }
+        Err(SdkError::Verify(
+            "no config directory found (XDG_CONFIG_HOME, HOME, APPDATA, USERPROFILE all unset or empty)".into(),
+        ))
     }
 
     #[must_use]
@@ -304,8 +338,12 @@ pub fn validate_build_config(cfg: &BuildConfig) -> Result<()> {
     Ok(())
 }
 
+const MAX_TAR_ENTRIES: usize = 10_000;
+const MAX_TAR_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_TAR_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Unpacks a `.tar.gz` (or plain `.tar`) archive into `dest_dir`, rejecting path traversal,
-/// absolute paths, symlinks, and hardlinks.
+/// absolute paths, symlinks, hardlinks, and archive bombs.
 pub fn extract_tar_gz_safe(archive_bytes: &[u8], dest_dir: &Path) -> Result<()> {
     if archive_bytes.is_empty() {
         return Err(SdkError::Verify("source archive is empty".into()));
@@ -319,12 +357,38 @@ pub fn extract_tar_gz_safe(archive_bytes: &[u8], dest_dir: &Path) -> Result<()> 
 }
 
 fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
+    unpack_tar_safe_with_limits(
+        reader,
+        dest_dir,
+        MAX_TAR_ENTRIES,
+        MAX_TAR_FILE_BYTES,
+        MAX_TAR_TOTAL_BYTES,
+    )
+}
+
+fn unpack_tar_safe_with_limits<R: Read>(
+    reader: R,
+    dest_dir: &Path,
+    max_entries: usize,
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+) -> Result<()> {
     let mut archive = Archive::new(reader);
     let entries = archive
         .entries()
         .map_err(|e| SdkError::Verify(format!("invalid tar archive: {e}")))?;
 
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
+
     for entry_res in entries {
+        entry_count = entry_count.saturating_add(1);
+        if entry_count > max_entries {
+            return Err(SdkError::Verify(format!(
+                "tar archive exceeds max entry count ({max_entries})"
+            )));
+        }
+
         let mut entry =
             entry_res.map_err(|e| SdkError::Verify(format!("reading tar entry failed: {e}")))?;
         let entry_type = entry.header().entry_type();
@@ -370,11 +434,35 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
                 std::fs::create_dir_all(&target)?;
             }
             EntryType::Regular | EntryType::Continuous => {
+                let declared_size = entry.header().size().unwrap_or(0);
+                let remaining = max_total_bytes.saturating_sub(total_bytes);
+                let cap = max_file_bytes.min(remaining);
+                if declared_size > max_file_bytes {
+                    return Err(SdkError::Verify(format!(
+                        "tar entry '{}' exceeds max file size ({declared_size} > {max_file_bytes} bytes)",
+                        rel_path.display()
+                    )));
+                }
+                if declared_size > remaining {
+                    return Err(SdkError::Verify(format!(
+                        "tar archive exceeds max total extracted size ({max_total_bytes} bytes)"
+                    )));
+                }
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
                 let mut out = File::create(&target)?;
-                std::io::copy(&mut entry, &mut out)?;
+                let mut limited = (&mut entry).take(cap.saturating_add(1));
+                let copied = std::io::copy(&mut limited, &mut out)?;
+                if copied > cap {
+                    drop(out);
+                    let _ = std::fs::remove_file(&target);
+                    return Err(SdkError::Verify(format!(
+                        "tar entry '{}' exceeded extraction byte cap ({cap} bytes)",
+                        rel_path.display()
+                    )));
+                }
+                total_bytes = total_bytes.saturating_add(copied);
             }
             other => {
                 return Err(SdkError::Verify(format!(
@@ -387,12 +475,36 @@ fn unpack_tar_safe<R: Read>(reader: R, dest_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn validate_git_arg(label: &str, value: &str) -> Result<String> {
+pub(crate) fn validate_git_source_url(value: &str) -> Result<String> {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
-        return Err(SdkError::Validation(format!("invalid {label} '{value}'")));
+        return Err(SdkError::Validation(format!(
+            "invalid source_url '{value}'"
+        )));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| SdkError::Validation(format!("invalid source_url '{value}': {e}")))?;
+    if parsed.scheme() != "https" || !parsed.has_host() {
+        return Err(SdkError::Validation(format!(
+            "source_url must use https:// scheme with a host: '{value}'"
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(SdkError::Validation(format!(
+            "source_url must not contain embedded credentials: '{value}'"
+        )));
     }
     Ok(trimmed.to_owned())
+}
+
+pub(crate) fn validate_git_commit(value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.len() != 40 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SdkError::Validation(format!(
+            "commit must be a pinned 40-char hex SHA-1 for git fallback: '{value}'"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 async fn fetch_source_to_dir<S: StorageClient + ?Sized>(
@@ -405,7 +517,10 @@ async fn fetch_source_to_dir<S: StorageClient + ?Sized>(
     let mut storage_err: Option<SdkError> = None;
 
     if !cid.is_empty() {
-        match storage.download(cid).await {
+        match storage
+            .download_bounded(cid, crate::storage::MAX_SOURCE_ARCHIVE_BYTES)
+            .await
+        {
             Ok(bytes) => {
                 extract_tar_gz_safe(&bytes, src_dir)?;
                 return Ok(SourceOrigin::StorageCid {
@@ -435,15 +550,27 @@ async fn fetch_source_to_dir<S: StorageClient + ?Sized>(
         )));
     }
 
-    let url = validate_git_arg("source_url", url)?;
-    let commit = validate_git_arg("commit", commit)?;
+    let url = validate_git_source_url(url)?;
+    let commit = validate_git_commit(commit)?;
 
     let clone_out = Command::new("git")
-        .arg("clone")
-        .arg("--no-checkout")
-        .arg("--")
+        .args([
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "submodule.recurse=false",
+            "clone",
+            "--no-checkout",
+            "--",
+        ])
         .arg(&url)
         .arg(src_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
         .output()
         .await?;
     if !clone_out.status.success() {
@@ -454,11 +581,19 @@ async fn fetch_source_to_dir<S: StorageClient + ?Sized>(
     }
 
     let checkout_out = Command::new("git")
-        .arg("-C")
+        .args([
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "submodule.recurse=false",
+            "-C",
+        ])
         .arg(src_dir)
         .arg("checkout")
         .arg("--detach")
         .arg(&commit)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
         .output()
         .await?;
     if !checkout_out.status.success() {
@@ -609,9 +744,20 @@ pub async fn verify_entry<R: SequencerRpc + ?Sized, S: StorageClient + ?Sized>(
 
     let manifest_rel = entry.fields.build.manifest_path.trim();
     let manifest_abs = src_dir.join(manifest_rel);
-    if !manifest_abs.is_file() {
-        return Err(SdkError::Verify(format!(
+    let canon_src = src_dir.canonicalize()?;
+    let canon_manifest = manifest_abs.canonicalize().map_err(|_| {
+        SdkError::Verify(format!(
             "manifest path '{manifest_rel}' does not exist in fetched source"
+        ))
+    })?;
+    if !canon_manifest.starts_with(&canon_src) {
+        return Err(SdkError::Verify(format!(
+            "manifest path '{manifest_rel}' escapes source directory"
+        )));
+    }
+    if !canon_manifest.is_file() {
+        return Err(SdkError::Verify(format!(
+            "manifest path '{manifest_rel}' is not a regular file"
         )));
     }
 
@@ -625,11 +771,12 @@ pub async fn verify_entry<R: SequencerRpc + ?Sized, S: StorageClient + ?Sized>(
         .arg("risczero")
         .arg("build")
         .arg("--manifest-path")
-        .arg(&manifest_abs)
+        .arg(&canon_manifest)
         .current_dir(src_dir)
         .env("RISC0_DOCKER_CONTAINER_TAG", docker_tag)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_BUILD_JOBS", &jobs)
+        .kill_on_drop(true)
         .output()
         .await?;
 
@@ -706,12 +853,15 @@ mod tests {
     use tar::Builder;
 
     #[test]
+    #[ignore = "requires compiled guest binary (./scripts/build-guest.sh)"]
     fn compute_image_id_matches_stage1_guest_if_present() {
         let bin_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/guest/riscv32im-risc0-zkvm-elf/docker/registry.bin");
-        if !bin_path.exists() {
-            return;
-        }
+        assert!(
+            bin_path.exists(),
+            "missing compiled guest binary at {} (run ./scripts/build-guest.sh first)",
+            bin_path.display()
+        );
         let expected = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../idl/registry.image-id"),
         )
@@ -896,5 +1046,245 @@ mod tests {
             "[build]\njobs = 3\n"
         );
         assert!(!legacy_cargo.join("config.toml").exists());
+    }
+
+    #[test]
+    fn git_fallback_validation_rejects_unsafe_urls_and_unpinned_commits() {
+        assert_eq!(
+            validate_git_source_url("https://github.com/logos-co/lez-registry").unwrap(),
+            "https://github.com/logos-co/lez-registry"
+        );
+        for bad_url in [
+            "",
+            "file:///etc/passwd",
+            "/local/repo",
+            "ssh://git@github.com/logos-co/lez-registry.git",
+            "git@github.com:logos-co/lez-registry.git",
+            "http://example.com/repo.git",
+            "ext::sh -c id",
+            "https://user:pass@github.com/logos-co/lez-registry",
+            "--upload-pack=/bin/sh",
+        ] {
+            assert!(
+                validate_git_source_url(bad_url).is_err(),
+                "expected invalid source_url: {bad_url:?}"
+            );
+        }
+
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(validate_git_commit(&sha.to_uppercase()).unwrap(), sha);
+        for bad_commit in [
+            "",
+            "main",
+            "HEAD",
+            "deadbeef",
+            "--detach",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            assert!(
+                validate_git_commit(bad_commit).is_err(),
+                "expected invalid commit: {bad_commit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extract_tar_gz_safe_rejects_hardlinks_and_bombs() {
+        // Hardlink rejection
+        let mut link_buf = Vec::new();
+        {
+            let enc = GzEncoder::new(&mut link_buf, Compression::default());
+            let mut tar = Builder::new(enc);
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(EntryType::Link);
+            hdr.set_size(0);
+            hdr.set_mode(0o644);
+            hdr.set_link_name("target.txt").unwrap();
+            hdr.set_cksum();
+            tar.append_data(&mut hdr, "hardlink", std::io::empty())
+                .unwrap();
+            tar.finish().unwrap();
+        }
+        let dest = tempdir().unwrap();
+        assert!(extract_tar_gz_safe(&link_buf, dest.path()).is_err());
+
+        // Helper archive with 3 files of 10 bytes each
+        let mut tar_buf = Vec::new();
+        {
+            let mut tar = Builder::new(&mut tar_buf);
+            for i in 0..3 {
+                let data = [b'a'; 10];
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(data.len() as u64);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                tar.append_data(&mut hdr, format!("f{i}.txt"), &data[..])
+                    .unwrap();
+            }
+            tar.finish().unwrap();
+        }
+
+        // Entry-count cap
+        let d1 = tempdir().unwrap();
+        assert!(unpack_tar_safe_with_limits(&tar_buf[..], d1.path(), 2, 100, 100).is_err());
+        // Per-file cap
+        let d2 = tempdir().unwrap();
+        assert!(unpack_tar_safe_with_limits(&tar_buf[..], d2.path(), 10, 9, 100).is_err());
+        // Total-bytes cap
+        let d3 = tempdir().unwrap();
+        assert!(unpack_tar_safe_with_limits(&tar_buf[..], d3.path(), 10, 100, 25).is_err());
+        // Fits within caps
+        let d4 = tempdir().unwrap();
+        unpack_tar_safe_with_limits(&tar_buf[..], d4.path(), 10, 10, 30).unwrap();
+    }
+
+    #[tokio::test]
+    async fn verify_entry_rejects_undeployed_program_and_unsafe_git_fallback() {
+        use async_trait::async_trait;
+        use common::{block::TransactionReceipt, HashType};
+        use lee_core::{
+            account::Actor,
+            program::{ProgramHeader, PROGRAM_LOADER_ACCOUNT_ID},
+        };
+        use program_loader_core::LoaderActorState as _;
+
+        struct TestRpc(Option<Vec<u8>>);
+
+        #[async_trait]
+        impl SequencerRpc for TestRpc {
+            async fn get_actor_state(&self, actor: Actor) -> Result<Option<Vec<u8>>> {
+                if actor.program_account_id == PROGRAM_LOADER_ACCOUNT_ID {
+                    Ok(self.0.clone())
+                } else {
+                    Ok(None)
+                }
+            }
+            async fn get_transaction_receipt(
+                &self,
+                _tx_hash: HashType,
+            ) -> Result<Option<TransactionReceipt>> {
+                Ok(None)
+            }
+            async fn check_health(&self) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        struct EmptyStorage;
+
+        #[async_trait]
+        impl StorageClient for EmptyStorage {
+            async fn upload(&self, _data: &[u8]) -> Result<String> {
+                Err(SdkError::Storage("unsupported".into()))
+            }
+            async fn download(&self, _cid: &str) -> Result<Vec<u8>> {
+                Err(SdkError::Storage("missing".into()))
+            }
+        }
+
+        let prog = AccountId::new([7; 32]);
+        let mut entry = Entry {
+            program_id: prog,
+            author: prog,
+            kind: Kind::Deployer,
+            fields: registry_core::Fields {
+                name: "demo".into(),
+                version: "0.1.0".into(),
+                author_name: "a".into(),
+                description: "d".into(),
+                tags: vec![],
+                idl_cid: String::new(),
+                idl_sha256: [0; 32],
+                code_cid: String::new(),
+                source_url: "file:///etc/passwd".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                build: BuildConfig {
+                    docker_tag: "r0.1.91.1".into(),
+                    manifest_path: "guest/Cargo.toml".into(),
+                    bin_name: "demo".into(),
+                },
+                claimed_image_id: [0; 32],
+            },
+            registered_at_ms: 0,
+            updated_at_ms: 0,
+            slot: 0,
+        };
+
+        // Undeployed program -> ProgramNotDeployed
+        let err = verify_entry(
+            &TestRpc(None),
+            &EmptyStorage,
+            &entry,
+            &VerifyOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SdkError::ProgramNotDeployed(id) if id == prog));
+
+        // Deployed program with file:// git fallback -> Validation error before running git
+        let hdr = ProgramHeader {
+            image_id: [1; 8],
+            program_first_segment: AccountId::new([9; 32]),
+            immutable: true,
+        }
+        .to_loader_actor_state();
+        let err = verify_entry(
+            &TestRpc(Some(hdr.clone())),
+            &EmptyStorage,
+            &entry,
+            &VerifyOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SdkError::Validation(_)));
+
+        // Valid https URL with unpinned branch name -> Validation error before running git
+        entry.fields.source_url = "https://github.com/logos-co/lez-registry".into();
+        entry.fields.commit = "main".into();
+        let err = verify_entry(
+            &TestRpc(Some(hdr)),
+            &EmptyStorage,
+            &entry,
+            &VerifyOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SdkError::Validation(_)));
+    }
+
+    #[test]
+    fn default_path_from_handles_xdg_home_empty_and_windows() {
+        assert_eq!(
+            VerifiedStore::default_path_from(Some("/xdg"), Some("/home/u"), None, None, false)
+                .unwrap(),
+            PathBuf::from("/xdg/lez-registry/verified.json")
+        );
+        assert_eq!(
+            VerifiedStore::default_path_from(Some("  "), Some("/home/u"), None, None, false)
+                .unwrap(),
+            PathBuf::from("/home/u/.config/lez-registry/verified.json")
+        );
+        assert!(VerifiedStore::default_path_from(Some(""), Some("  "), None, None, false).is_err());
+        assert_eq!(
+            VerifiedStore::default_path_from(
+                None,
+                None,
+                Some("C:\\Users\\u\\AppData\\Roaming"),
+                Some("C:\\Users\\u"),
+                true
+            )
+            .unwrap(),
+            PathBuf::from("C:\\Users\\u\\AppData\\Roaming")
+                .join("lez-registry")
+                .join("verified.json")
+        );
+        assert_eq!(
+            VerifiedStore::default_path_from(None, None, Some(""), Some("C:\\Users\\u"), true)
+                .unwrap(),
+            PathBuf::from("C:\\Users\\u")
+                .join(".config")
+                .join("lez-registry")
+                .join("verified.json")
+        );
     }
 }

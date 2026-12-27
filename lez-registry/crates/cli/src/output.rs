@@ -2,8 +2,8 @@
 
 use chrono::DateTime;
 use lez_registry_sdk::{
-    hash32_to_hex, Entry, IdlStatus, Kind, ProgramHeaderInfo, RegisterReceipt, ResolvedProgram,
-    UpdateReceipt, VerificationResult, VerifiedRecord,
+    hash32_to_hex, Entry, IdlStatus, Kind, ProgramHeaderInfo, RegisterReceipt, ResolvedEntry,
+    ResolvedProgram, UpdateReceipt, VerificationResult, VerifiedRecord,
 };
 use serde::Serialize;
 
@@ -274,6 +274,140 @@ pub fn print_update(receipt: &UpdateReceipt, idl_cid: &str, code_cid: &str, json
     }
 }
 
+fn resolve_entry_json(resolved: &ResolvedEntry) -> ResolveJson {
+    let (deployer_entry, third_party_entries) = match resolved.entry.kind {
+        Kind::Deployer => (Some(EntryJson::from(&resolved.entry)), Vec::new()),
+        Kind::ThirdParty => (None, vec![EntryJson::from(&resolved.entry)]),
+    };
+    ResolveJson {
+        program_id: resolved.program_id.to_string(),
+        header: resolved.header.as_ref().map(HeaderJson::from),
+        deployer_entry,
+        third_party_entries,
+        idl: IdlJson::from(&resolved.idl),
+        local_verification: resolved.local_verification.clone(),
+    }
+}
+
+fn print_entry_details(entry: &Entry) {
+    println!(
+        "Entry:    {} v{} [{}] (slot {})",
+        entry.fields.name,
+        entry.fields.version,
+        kind_str(entry.kind),
+        entry.slot
+    );
+    println!("Author:   {} ({})", entry.fields.author_name, entry.author);
+    if !entry.fields.description.is_empty() {
+        println!("Desc:     {}", entry.fields.description);
+    }
+    if !entry.fields.tags.is_empty() {
+        println!("Tags:     {}", entry.fields.tags.join(", "));
+    }
+    println!(
+        "Created:  {} ({})",
+        format_epoch_ms_utc(entry.registered_at_ms),
+        entry.registered_at_ms
+    );
+    println!(
+        "Updated:  {} ({})",
+        format_epoch_ms_utc(entry.updated_at_ms),
+        entry.updated_at_ms
+    );
+    println!("IDL CID:  {}", entry.fields.idl_cid);
+    println!("Code CID: {}", entry.fields.code_cid);
+    if !entry.fields.source_url.is_empty() || !entry.fields.commit.is_empty() {
+        println!(
+            "Source:   {} @ {}",
+            entry.fields.source_url, entry.fields.commit
+        );
+    }
+    if !entry.fields.build.docker_tag.is_empty()
+        || !entry.fields.build.manifest_path.is_empty()
+        || !entry.fields.build.bin_name.is_empty()
+    {
+        println!(
+            "Build:    tag={} manifest={} bin={}",
+            entry.fields.build.docker_tag,
+            entry.fields.build.manifest_path,
+            entry.fields.build.bin_name
+        );
+    }
+    if entry.fields.claimed_image_id != [0u8; 32] {
+        println!(
+            "Claimed:  image_id={}",
+            hash32_to_hex(&entry.fields.claimed_image_id)
+        );
+    }
+}
+
+fn print_header_line(header: Option<&ProgramHeaderInfo>) {
+    match header {
+        Some(hdr) => println!(
+            "Header:   image_id={} ({})",
+            hdr.image_id_hex,
+            if hdr.immutable {
+                "immutable"
+            } else {
+                "upgradeable"
+            }
+        ),
+        None => println!("Header:   not a deployed program"),
+    }
+}
+
+fn print_verification_and_idl(
+    local_verification: Option<&VerifiedRecord>,
+    idl: &IdlStatus,
+    show_idl: bool,
+) {
+    match local_verification {
+        Some(v) => println!(
+            "Verified: local match at {} ({})",
+            format_epoch_ms_utc(v.verified_at_ms),
+            if v.immutable {
+                "immutable"
+            } else {
+                "verified for current code; program is upgradeable"
+            }
+        ),
+        None => println!("Verified: not locally verified for current ImageID"),
+    }
+
+    match idl {
+        IdlStatus::Available { raw_json, idl } => {
+            println!(
+                "IDL:      available (name={}, {} messages, {} types)",
+                idl.name,
+                idl.messages.len(),
+                idl.types.len()
+            );
+            if show_idl {
+                println!("{raw_json}");
+            }
+        }
+        IdlStatus::Unavailable { reason } => {
+            println!("IDL:      unavailable ({reason})");
+        }
+    }
+}
+
+pub fn print_resolved_entry(resolved: &ResolvedEntry, show_idl: bool, json: bool) {
+    if json {
+        let _ = print_json(&resolve_entry_json(resolved));
+        return;
+    }
+
+    println!("Program:  {}", resolved.program_id);
+    print_header_line(resolved.header.as_ref());
+    print_entry_details(&resolved.entry);
+    print_verification_and_idl(
+        resolved.local_verification.as_ref(),
+        &resolved.idl,
+        show_idl,
+    );
+}
+
 pub fn print_resolved(
     resolved: &ResolvedProgram,
     third_party: &[Entry],
@@ -294,103 +428,18 @@ pub fn print_resolved(
     }
 
     println!("Program:  {}", resolved.program_id);
-    match &resolved.header {
-        Some(hdr) => println!(
-            "Header:   image_id={} ({})",
-            hdr.image_id_hex,
-            if hdr.immutable {
-                "immutable"
-            } else {
-                "upgradeable"
-            }
-        ),
-        None => println!("Header:   not a deployed program"),
-    }
+    print_header_line(resolved.header.as_ref());
 
     match &resolved.deployer_entry {
-        Some(entry) => {
-            println!(
-                "Entry:    {} v{} [{}] (slot {})",
-                entry.fields.name,
-                entry.fields.version,
-                kind_str(entry.kind),
-                entry.slot
-            );
-            println!("Author:   {} ({})", entry.fields.author_name, entry.author);
-            if !entry.fields.description.is_empty() {
-                println!("Desc:     {}", entry.fields.description);
-            }
-            if !entry.fields.tags.is_empty() {
-                println!("Tags:     {}", entry.fields.tags.join(", "));
-            }
-            println!(
-                "Created:  {} ({})",
-                format_epoch_ms_utc(entry.registered_at_ms),
-                entry.registered_at_ms
-            );
-            println!(
-                "Updated:  {} ({})",
-                format_epoch_ms_utc(entry.updated_at_ms),
-                entry.updated_at_ms
-            );
-            println!("IDL CID:  {}", entry.fields.idl_cid);
-            println!("Code CID: {}", entry.fields.code_cid);
-            if !entry.fields.source_url.is_empty() || !entry.fields.commit.is_empty() {
-                println!(
-                    "Source:   {} @ {}",
-                    entry.fields.source_url, entry.fields.commit
-                );
-            }
-            if !entry.fields.build.docker_tag.is_empty()
-                || !entry.fields.build.manifest_path.is_empty()
-                || !entry.fields.build.bin_name.is_empty()
-            {
-                println!(
-                    "Build:    tag={} manifest={} bin={}",
-                    entry.fields.build.docker_tag,
-                    entry.fields.build.manifest_path,
-                    entry.fields.build.bin_name
-                );
-            }
-            if entry.fields.claimed_image_id != [0u8; 32] {
-                println!(
-                    "Claimed:  image_id={}",
-                    hash32_to_hex(&entry.fields.claimed_image_id)
-                );
-            }
-        }
+        Some(entry) => print_entry_details(entry),
         None => println!("Entry:    no deployer entry registered"),
     }
 
-    match &resolved.local_verification {
-        Some(v) => println!(
-            "Verified: local match at {} ({})",
-            format_epoch_ms_utc(v.verified_at_ms),
-            if v.immutable {
-                "immutable"
-            } else {
-                "verified for current code; program is upgradeable"
-            }
-        ),
-        None => println!("Verified: not locally verified for current ImageID"),
-    }
-
-    match &resolved.idl {
-        IdlStatus::Available { raw_json, idl } => {
-            println!(
-                "IDL:      available (name={}, {} messages, {} types)",
-                idl.name,
-                idl.messages.len(),
-                idl.types.len()
-            );
-            if show_idl {
-                println!("{raw_json}");
-            }
-        }
-        IdlStatus::Unavailable { reason } => {
-            println!("IDL:      unavailable ({reason})");
-        }
-    }
+    print_verification_and_idl(
+        resolved.local_verification.as_ref(),
+        &resolved.idl,
+        show_idl,
+    );
 
     if !third_party.is_empty() {
         println!("\nThird-party entries ({}):", third_party.len());
@@ -643,5 +692,48 @@ mod tests {
         assert_eq!(val["fields"]["claimed_image_id"], "cd".repeat(32));
         assert_eq!(val["registered_at_utc"], "2026-01-01T00:00:00+00:00");
         assert_eq!(val["updated_at_utc"], "2026-01-01T00:01:00+00:00");
+    }
+
+    #[test]
+    fn resolve_entry_json_keeps_third_party_out_of_deployer_entry() {
+        let entry = Entry {
+            program_id: AccountId::new([1; 32]),
+            author: AccountId::new([2; 32]),
+            kind: Kind::ThirdParty,
+            fields: Fields {
+                name: "tp-demo".into(),
+                version: "0.1.0".into(),
+                author_name: "bob".into(),
+                description: "desc".into(),
+                tags: vec![],
+                idl_cid: String::new(),
+                idl_sha256: [0; 32],
+                code_cid: String::new(),
+                source_url: String::new(),
+                commit: String::new(),
+                build: BuildConfig {
+                    docker_tag: String::new(),
+                    manifest_path: String::new(),
+                    bin_name: String::new(),
+                },
+                claimed_image_id: [0; 32],
+            },
+            registered_at_ms: 10,
+            updated_at_ms: 10,
+            slot: 1,
+        };
+        let resolved = ResolvedEntry {
+            program_id: entry.program_id,
+            header: None,
+            entry,
+            idl: IdlStatus::Unavailable {
+                reason: lez_registry_sdk::IdlUnavailableReason::MissingCid,
+            },
+            local_verification: None,
+        };
+        let val = serde_json::to_value(resolve_entry_json(&resolved)).unwrap();
+        assert!(val["deployer_entry"].is_null());
+        assert_eq!(val["third_party_entries"].as_array().unwrap().len(), 1);
+        assert_eq!(val["third_party_entries"][0]["kind"], "third_party");
     }
 }

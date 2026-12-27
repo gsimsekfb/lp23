@@ -124,6 +124,17 @@ impl StorageClient for CliStorage {
             Self::Local(s) => s.download(cid).await,
         }
     }
+
+    async fn download_bounded(
+        &self,
+        cid: &str,
+        max_bytes: usize,
+    ) -> lez_registry_sdk::Result<Vec<u8>> {
+        match self {
+            Self::Rest(s) => s.download_bounded(cid, max_bytes).await,
+            Self::Local(s) => s.download_bounded(cid, max_bytes).await,
+        }
+    }
 }
 
 /// CLI for the LEZ Program Registry (LP-0023).

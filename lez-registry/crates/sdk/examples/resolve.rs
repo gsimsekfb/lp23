@@ -6,7 +6,9 @@
 //!   LOGOS_STORAGE_URL=http://127.0.0.1:8080 \
 //!   cargo run -p lez-registry-sdk --example resolve -- <program_id>
 
-use lez_registry_sdk::{parse_account_id, IdlStatus, RegistryClient};
+use lez_registry_sdk::{
+    parse_account_id, IdlStatus, LocalDir, RegistryClient, ResolvedProgram, SequencerHttpClient,
+};
 
 #[tokio::main]
 async fn main() {
@@ -33,7 +35,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 println!(
                     "Usage: resolve [--registry <registry_id>] <program_id>\n\
                      Env: LEZ_REGISTRY_PROGRAM_ID, LEZ_SEQUENCER_URL (default http://127.0.0.1:3040), \
-                     LOGOS_STORAGE_URL (default http://127.0.0.1:8080)"
+                     LOGOS_STORAGE_URL (default http://127.0.0.1:8080), LEZ_STORAGE_DIR"
                 );
                 return Ok(());
             }
@@ -55,11 +57,26 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let registry_id = parse_account_id(&registry_str)?;
     let sequencer_url =
         std::env::var("LEZ_SEQUENCER_URL").unwrap_or_else(|_| "http://127.0.0.1:3040".to_owned());
-    let storage_url =
-        std::env::var("LOGOS_STORAGE_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned());
+    let storage_url = std::env::var("LOGOS_STORAGE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let storage_dir = std::env::var("LEZ_STORAGE_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
 
-    let client = RegistryClient::connect(registry_id, &sequencer_url, &storage_url)?;
-    let resolved = client.resolve(program_id).await?;
+    let resolved: ResolvedProgram = match (storage_url, storage_dir) {
+        (None, Some(dir)) => {
+            let rpc = SequencerHttpClient::new(&sequencer_url)?;
+            let storage = LocalDir::new(dir)?;
+            let client = RegistryClient::new(registry_id, rpc, storage);
+            client.resolve(program_id).await?
+        }
+        (url, _) => {
+            let url = url.unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
+            let client = RegistryClient::connect(registry_id, &sequencer_url, &url)?;
+            client.resolve(program_id).await?
+        }
+    };
 
     println!("Program:  {}", resolved.program_id);
     match &resolved.header {

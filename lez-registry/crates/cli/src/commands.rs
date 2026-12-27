@@ -7,15 +7,16 @@ use std::{
 
 use futures::{stream, StreamExt};
 use lez_registry_sdk::{
-    build_register_mentions, encode_register, encode_update, entry_pda_for, parse_account_id,
-    parse_hash32_hex, publish_idl, publish_source, publish_source_archive, AccountId, BuildConfig,
-    Fields, Kind, LezWallet, ProgramHeaderInfo, PublishedArtifact, RegistryClient, SdkError,
-    SearchQuery, SequencerHttpClient, StorageClient, VerifiedStore, VerifyOptions,
+    build_register_mentions, encode_register, encode_update, entry_pda_for,
+    open_wallet_with_client, parse_account_id, parse_hash32_hex, publish_idl, publish_source,
+    publish_source_archive, AccountId, BuildConfig, Fields, Kind, LezWallet, ProgramHeaderInfo,
+    PublishedArtifact, RegistryClient, SdkError, SearchQuery, SequencerHttpClient, StorageClient,
+    VerifiedStore, VerifyOptions,
 };
 use tokio::process::Command as TokioCommand;
 use wallet::{
     account::{AccountIdWithPrivacy, Label},
-    AccountIdentity, AccountMention, ExecutionFailureKind, WalletCore,
+    AccountIdentity, AccountMention, ExecutionFailureKind,
 };
 
 use crate::{
@@ -54,8 +55,7 @@ fn connect_client(cli: &Cli) -> Result<(CliClient, SequencerHttpClient), CliErro
 }
 
 fn open_wallet(rpc: &SequencerHttpClient) -> Result<LezWallet, CliError> {
-    WalletCore::from_env_with_client(rpc.inner().clone())
-        .map_err(|e| CliError::Sdk(SdkError::Wallet(format!("failed to open wallet: {e:#}"))))
+    open_wallet_with_client(rpc).map_err(CliError::Sdk)
 }
 
 fn resolve_account_arg(wallet: &LezWallet, raw: &str) -> Result<AccountId, CliError> {
@@ -531,7 +531,7 @@ async fn cmd_get(cli: &Cli, args: &GetArgs) -> Result<(), CliError> {
             ))
         })?;
         let resolved = client.resolve_entry(&entry).await?;
-        output::print_resolved(&resolved, &[], args.show_idl, cli.json);
+        output::print_resolved_entry(&resolved, args.show_idl, cli.json);
         return Ok(());
     }
 

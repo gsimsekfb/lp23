@@ -178,6 +178,10 @@ async fn run_lifecycle_with_storage<S: StorageClient>(
         .send_pub_tx_paid_by(unauth_mentions, 0, unauth_payload, Some(fee_payer))
         .await
         .expect_err("unauthorised deployer call must be refused");
+    assert!(
+        matches!(unauth_err, wallet::ExecutionFailureKind::SimulatedRevert(_)),
+        "expected SimulatedRevert for unauthorised deployer call, got: {unauth_err:#}"
+    );
     println!("Unauthorised deployer attempt refused as expected: {unauth_err:#}");
 
     // 6. Third-party registration targeting occupied slot 0 -> tests slot-race retry once!

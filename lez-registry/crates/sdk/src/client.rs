@@ -86,6 +86,16 @@ pub struct ResolvedProgram {
     pub local_verification: Option<VerifiedRecord>,
 }
 
+/// View returned by [`RegistryClient::resolve_entry`] for a specific entry (deployer or third-party).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedEntry {
+    pub program_id: AccountId,
+    pub header: Option<ProgramHeaderInfo>,
+    pub entry: Entry,
+    pub idl: IdlStatus,
+    pub local_verification: Option<VerifiedRecord>,
+}
+
 /// Client for reading, resolving, searching, registering, updating, and verifying
 /// LEZ Program Registry entries.
 #[derive(Debug, Clone)]
@@ -143,6 +153,13 @@ impl<R, S> RegistryClient<R, S> {
     pub const fn storage(&self) -> &S {
         &self.storage
     }
+}
+
+fn slot_batch(cursor: u64, batch_size: u64) -> (Vec<u64>, Option<u64>) {
+    let last = cursor.saturating_add(batch_size.saturating_sub(1));
+    let slots: Vec<u64> = (cursor..=last).collect();
+    let next = last.checked_add(1);
+    (slots, next)
 }
 
 fn decode_registry_state(bytes: &[u8]) -> Result<RegistryState> {
@@ -216,8 +233,7 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
     pub async fn find_next_empty_slot_from(&self, start: u64) -> Result<u64> {
         let mut cursor = start;
         loop {
-            let batch_end = cursor.saturating_add(SCAN_BATCH_SIZE as u64);
-            let slots: Vec<u64> = (cursor..batch_end).collect();
+            let (slots, next_cursor) = slot_batch(cursor, SCAN_BATCH_SIZE as u64);
             let results = stream::iter(slots.iter().copied().map(|s| async move {
                 let occupied = self.get_slot(s).await?.is_some();
                 Ok::<(u64, bool), SdkError>((s, occupied))
@@ -232,7 +248,10 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
                     return Ok(s);
                 }
             }
-            cursor = batch_end;
+            match next_cursor {
+                Some(next) => cursor = next,
+                None => return Err(SdkError::Validation("slot space exhausted".into())),
+            }
         }
     }
 
@@ -256,7 +275,11 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
             };
         }
 
-        let bytes = match self.storage.download(cid).await {
+        let bytes = match self
+            .storage
+            .download_bounded(cid, crate::storage::MAX_IDL_BYTES)
+            .await
+        {
             Ok(b) => b,
             Err(e) => {
                 return IdlStatus::Unavailable {
@@ -329,15 +352,15 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
     }
 
     /// Resolves a specific registry `entry` (deployer or third-party) to its header, IDL,
-    /// and local verification mark.
-    pub async fn resolve_entry(&self, entry: &Entry) -> Result<ResolvedProgram> {
+    /// and local verification mark without mislabeling third-party entries as deployer entries.
+    pub async fn resolve_entry(&self, entry: &Entry) -> Result<ResolvedEntry> {
         let header = self.get_header(entry.program_id).await?;
         let idl = self.fetch_idl_for_entry(entry).await;
         let local_verification = self.lookup_local_verification(entry.program_id, header.as_ref());
-        Ok(ResolvedProgram {
+        Ok(ResolvedEntry {
             program_id: entry.program_id,
             header,
-            deployer_entry: Some(entry.clone()),
+            entry: entry.clone(),
             idl,
             local_verification,
         })
@@ -349,8 +372,7 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
         let mut entry_addrs = Vec::new();
         let mut cursor = 0u64;
         'scan: loop {
-            let batch_end = cursor.saturating_add(SCAN_BATCH_SIZE as u64);
-            let slots: Vec<u64> = (cursor..batch_end).collect();
+            let (slots, next_cursor) = slot_batch(cursor, SCAN_BATCH_SIZE as u64);
             let results = stream::iter(
                 slots
                     .iter()
@@ -367,7 +389,10 @@ impl<R: SequencerRpc, S: StorageClient> RegistryClient<R, S> {
                     None => break 'scan,
                 }
             }
-            cursor = batch_end;
+            match next_cursor {
+                Some(next) => cursor = next,
+                None => break 'scan,
+            }
         }
 
         let entry_results = stream::iter(
@@ -726,5 +751,231 @@ mod tests {
 
         let tp = client.third_party_entries(prog1).await.unwrap();
         assert_eq!(tp, vec![e2]);
+    }
+
+    #[tokio::test]
+    async fn resolve_entry_preserves_deployer_and_third_party_kinds() {
+        let reg = AccountId::new([9; 32]);
+        let prog = AccountId::new([1; 32]);
+        let tp_author = AccountId::new([2; 32]);
+        let dir = tempdir().unwrap();
+        let store = LocalDir::new(dir.path()).unwrap();
+        let rpc = MockRpc::default();
+        insert_header(&rpc, prog, [7; 8], true);
+
+        let dep = Entry {
+            program_id: prog,
+            author: prog,
+            kind: Kind::Deployer,
+            fields: sample_fields("", [0; 32]),
+            registered_at_ms: 100,
+            updated_at_ms: 100,
+            slot: 0,
+        };
+        let tp = Entry {
+            program_id: prog,
+            author: tp_author,
+            kind: Kind::ThirdParty,
+            fields: sample_fields("", [0; 32]),
+            registered_at_ms: 200,
+            updated_at_ms: 200,
+            slot: 1,
+        };
+        let client = RegistryClient::new(reg, rpc, store);
+
+        let res_dep = client.resolve_entry(&dep).await.unwrap();
+        assert_eq!(res_dep.entry, dep);
+        assert_eq!(res_dep.entry.kind, Kind::Deployer);
+        assert!(res_dep.header.is_some());
+
+        let res_tp = client.resolve_entry(&tp).await.unwrap();
+        assert_eq!(res_tp.entry, tp);
+        assert_eq!(res_tp.entry.kind, Kind::ThirdParty);
+        assert!(res_tp.header.is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_handles_no_entry_missing_header_and_local_verification() {
+        let reg = AccountId::new([9; 32]);
+        let prog = AccountId::new([1; 32]);
+        let dir = tempdir().unwrap();
+        let store = LocalDir::new(dir.path().join("store")).unwrap();
+        let verified_path = dir.path().join("verified.json");
+        let rpc = MockRpc::default();
+
+        // Missing header and no entry
+        let client =
+            RegistryClient::new(reg, rpc, store.clone()).with_verified_store(&verified_path);
+        let r_empty = client.resolve(prog).await.unwrap();
+        assert!(r_empty.header.is_none());
+        assert!(r_empty.deployer_entry.is_none());
+        assert!(r_empty.local_verification.is_none());
+        assert!(matches!(
+            r_empty.idl,
+            IdlStatus::Unavailable {
+                reason: IdlUnavailableReason::NoEntry
+            }
+        ));
+
+        // Present header with matching local verification record
+        let rpc2 = MockRpc::default();
+        insert_header(&rpc2, prog, [7; 8], true);
+        let hdr = read_program_header(&rpc2, prog).await.unwrap().unwrap();
+        let vstore = VerifiedStore::open(&verified_path);
+        let rec = VerifiedRecord {
+            program_id: prog.to_string(),
+            image_id: hdr.image_id_hex.clone(),
+            immutable: true,
+            verified_at_ms: 42,
+            source_origin: crate::verify::SourceOrigin::StorageCid { cid: "c".into() },
+            commit: "abc".into(),
+            build: crate::verify::BuildConfigSnapshot {
+                docker_tag: "r0.1.91.1".into(),
+                manifest_path: "guest/Cargo.toml".into(),
+                bin_name: "prog".into(),
+            },
+            entry_author: prog.to_string(),
+            entry_kind: "deployer".into(),
+        };
+        vstore.record(rec.clone()).unwrap();
+
+        let client2 = RegistryClient::new(reg, rpc2, store).with_verified_store(&verified_path);
+        let r_verified = client2.resolve(prog).await.unwrap();
+        assert_eq!(r_verified.local_verification, Some(rec));
+    }
+
+    #[tokio::test]
+    async fn list_spans_multiple_batches_and_slot_scan_handles_u64_max() {
+        let reg = AccountId::new([9; 32]);
+        let dir = tempdir().unwrap();
+        let store = LocalDir::new(dir.path()).unwrap();
+        let rpc = MockRpc::default();
+
+        let mut expected = Vec::new();
+        for i in 0u64..20 {
+            let mut id_bytes = [0u8; 32];
+            id_bytes[0] = (i + 1) as u8;
+            let prog = AccountId::new(id_bytes);
+            let e = Entry {
+                program_id: prog,
+                author: prog,
+                kind: Kind::Deployer,
+                fields: sample_fields("c", [0; 32]),
+                registered_at_ms: 100 + i,
+                updated_at_ms: 100 + i,
+                slot: i,
+            };
+            insert_entry(&rpc, reg, i, e.clone());
+            expected.push(e);
+        }
+
+        let client = RegistryClient::new(reg, rpc, store.clone());
+        assert_eq!(client.find_next_empty_slot().await.unwrap(), 20);
+        assert_eq!(client.list().await.unwrap(), expected);
+
+        // u64::MAX empty -> returns Ok(u64::MAX) without looping
+        assert_eq!(
+            client.find_next_empty_slot_from(u64::MAX).await.unwrap(),
+            u64::MAX
+        );
+
+        // u64::MAX occupied -> returns Err(Validation) instead of spinning forever
+        let rpc_full = MockRpc::default();
+        let prog_max = AccountId::new([42; 32]);
+        let e_max = Entry {
+            program_id: prog_max,
+            author: prog_max,
+            kind: Kind::Deployer,
+            fields: sample_fields("c", [0; 32]),
+            registered_at_ms: 1,
+            updated_at_ms: 1,
+            slot: u64::MAX,
+        };
+        insert_entry(&rpc_full, reg, u64::MAX, e_max);
+        let client_full = RegistryClient::new(reg, rpc_full, store);
+        assert!(matches!(
+            client_full.find_next_empty_slot_from(u64::MAX).await,
+            Err(SdkError::Validation(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn wrong_variant_state_returns_decode_error() {
+        let reg = AccountId::new([9; 32]);
+        let prog = AccountId::new([1; 32]);
+        let dir = tempdir().unwrap();
+        let store = LocalDir::new(dir.path()).unwrap();
+        let rpc = MockRpc::default();
+
+        let entry = Entry {
+            program_id: prog,
+            author: prog,
+            kind: Kind::Deployer,
+            fields: sample_fields("c", [0; 32]),
+            registered_at_ms: 1,
+            updated_at_ms: 1,
+            slot: 0,
+        };
+        // Store Slot at entry PDA and Entry at slot PDA
+        rpc.insert(
+            dep_pda(&reg, &prog),
+            reg,
+            RegistryState::Slot(SlotState {
+                entry_address: prog,
+            })
+            .encode(),
+        );
+        rpc.insert(slot_pda(&reg, 0), reg, RegistryState::Entry(entry).encode());
+
+        let client = RegistryClient::new(reg, rpc, store);
+        assert!(matches!(
+            client.get_deployer_entry(prog).await,
+            Err(SdkError::Decode(_))
+        ));
+        assert!(matches!(client.get_slot(0).await, Err(SdkError::Decode(_))));
+    }
+
+    #[tokio::test]
+    async fn oversized_idl_degrades_gracefully_to_fetch_failed() {
+        struct BoundedRejectStorage;
+
+        #[async_trait]
+        impl StorageClient for BoundedRejectStorage {
+            async fn upload(&self, _data: &[u8]) -> Result<String> {
+                Err(SdkError::Storage("unsupported".into()))
+            }
+            async fn download(&self, _cid: &str) -> Result<Vec<u8>> {
+                panic!("fetch_idl_for_entry must call download_bounded");
+            }
+            async fn download_bounded(&self, _cid: &str, max_bytes: usize) -> Result<Vec<u8>> {
+                assert_eq!(max_bytes, crate::storage::MAX_IDL_BYTES);
+                Err(SdkError::Storage("response exceeded max size".into()))
+            }
+        }
+
+        let reg = AccountId::new([9; 32]);
+        let prog = AccountId::new([1; 32]);
+        let rpc = MockRpc::default();
+        insert_header(&rpc, prog, [7; 8], true);
+        let entry = Entry {
+            program_id: prog,
+            author: prog,
+            kind: Kind::Deployer,
+            fields: sample_fields("huge-cid", [0; 32]),
+            registered_at_ms: 1,
+            updated_at_ms: 1,
+            slot: 0,
+        };
+        insert_entry(&rpc, reg, 0, entry.clone());
+
+        let client = RegistryClient::new(reg, rpc, BoundedRejectStorage);
+        let resolved = client.resolve(prog).await.unwrap();
+        assert_eq!(resolved.deployer_entry, Some(entry));
+        assert!(matches!(
+            resolved.idl,
+            IdlStatus::Unavailable {
+                reason: IdlUnavailableReason::FetchFailed(msg)
+            } if msg.contains("max size")
+        ));
     }
 }

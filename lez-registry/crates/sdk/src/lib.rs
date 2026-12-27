@@ -20,7 +20,7 @@ pub use address::{
     dep_pda, dep_seed, hash32_to_hex, parse_account_id, parse_hash32_hex, program_id_to_hash32,
     slot_pda, slot_seed, tp_pda, tp_seed, RegistryAddresses,
 };
-pub use client::{IdlStatus, IdlUnavailableReason, RegistryClient, ResolvedProgram};
+pub use client::{IdlStatus, IdlUnavailableReason, RegistryClient, ResolvedEntry, ResolvedProgram};
 pub use error::{Result, SdkError};
 pub use lee_core::account::AccountId;
 pub use registry_core::{
@@ -33,12 +33,12 @@ pub use rpc::{
 pub use search::{filter_entries, filter_third_party_entries, SearchQuery};
 pub use spel_framework_core::idl::SpelIdl;
 pub use storage::{
-    publish_idl, publish_source, publish_source_archive, sha256_bytes, LocalDir, LogosStorageRest,
-    PublishedArtifact, StorageClient,
+    publish_idl, publish_source, publish_source_archive, sha256_bytes, validate_cid, LocalDir,
+    LogosStorageRest, PublishedArtifact, StorageClient, MAX_IDL_BYTES, MAX_SOURCE_ARCHIVE_BYTES,
 };
 pub use tx::{
     build_register_mentions, build_update_mentions, encode_register, encode_update, entry_pda_for,
-    open_wallet_from_env, LezWallet, RegisterReceipt, UpdateReceipt,
+    open_wallet_from_env, open_wallet_with_client, LezWallet, RegisterReceipt, UpdateReceipt,
 };
 pub use verify::{
     compute_image_id, extract_tar_gz_safe, validate_build_config, verify_entry,

@@ -107,10 +107,10 @@ IDL:      unavailable (storage fetch failed: ...)
 
 ```rust
 use lez_registry_sdk::{
-    open_wallet_from_env, publish_idl, publish_source, BuildConfig, Fields, RegistryClient,
+    open_wallet_with_client, publish_idl, publish_source, BuildConfig, Fields, RegistryClient,
 };
 
-let wallet = open_wallet_from_env()?;
+let wallet = open_wallet_with_client(client.rpc())?;
 let idl_bytes = std::fs::read("idl/registry.json")?;
 let idl_art = publish_idl(client.storage(), &idl_bytes).await?;
 let code_art = publish_source(client.storage(), ".", "<commit-sha>").await?;

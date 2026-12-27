@@ -15,6 +15,30 @@ use tokio::process::Command;
 
 use crate::error::{Result, SdkError};
 
+/// Default maximum size for downloaded SPEL IDL artifacts (4 MiB).
+pub const MAX_IDL_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default maximum size for downloaded source archive tarballs (64 MiB).
+pub const MAX_SOURCE_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Validates a content identifier (CID) strictly against path traversal and URL injection.
+///
+/// Permits only non-empty ASCII alphanumeric characters, `-`, and `_`.
+pub fn validate_cid(cid: &str) -> Result<&str> {
+    if cid.bytes().any(|b| b.is_ascii_control()) {
+        return Err(SdkError::Storage(format!("invalid CID '{cid}'")));
+    }
+    let trimmed = cid.trim();
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(SdkError::Storage(format!("invalid CID '{cid}'")));
+    }
+    Ok(trimmed)
+}
+
 /// Off-chain content-addressed storage backend for IDL JSONs and source archives.
 #[async_trait]
 pub trait StorageClient: Send + Sync {
@@ -23,6 +47,18 @@ pub trait StorageClient: Send + Sync {
 
     /// Downloads raw bytes for `cid`.
     async fn download(&self, cid: &str) -> Result<Vec<u8>>;
+
+    /// Downloads raw bytes for `cid`, rejecting payloads larger than `max_bytes`.
+    async fn download_bounded(&self, cid: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let bytes = self.download(cid).await?;
+        if bytes.len() > max_bytes {
+            return Err(SdkError::Storage(format!(
+                "artifact '{cid}' exceeds max size ({} > {max_bytes} bytes)",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
 }
 
 /// Metadata returned after publishing an artifact to storage.
@@ -41,37 +77,67 @@ pub struct PublishedArtifact {
 #[derive(Clone, Debug)]
 pub struct LogosStorageRest {
     base_url: String,
+    base_url_parsed: reqwest::Url,
     http: reqwest::Client,
 }
 
 impl LogosStorageRest {
     /// Creates a new client targeting `base_url` (e.g. `http://127.0.0.1:8080`).
     pub fn new(base_url: impl Into<String>) -> Result<Self> {
-        let base_url = base_url.into().trim_end_matches('/').to_owned();
+        let base_url = base_url.into().trim().trim_end_matches('/').to_owned();
         if base_url.is_empty() {
             return Err(SdkError::Storage("storage base URL cannot be empty".into()));
+        }
+        let parsed = reqwest::Url::parse(&base_url).map_err(|e| {
+            SdkError::Storage(format!("invalid storage base URL '{base_url}': {e}"))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+            return Err(SdkError::Storage(format!(
+                "storage base URL '{base_url}' must be an http(s) URL with a host"
+            )));
         }
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
             .build()
             .map_err(|e| SdkError::Storage(format!("failed to build HTTP client: {e}")))?;
-        Ok(Self { base_url, http })
+        Ok(Self {
+            base_url,
+            base_url_parsed: parsed,
+            http,
+        })
     }
 
     #[must_use]
     pub fn base_url(&self) -> &str {
         &self.base_url
     }
+
+    fn build_url(&self, segments: &[&str]) -> Result<reqwest::Url> {
+        let mut url = self.base_url_parsed.clone();
+        {
+            let mut path = url.path_segments_mut().map_err(|()| {
+                SdkError::Storage(format!(
+                    "storage base URL '{}' cannot have path segments",
+                    self.base_url
+                ))
+            })?;
+            path.pop_if_empty();
+            for seg in segments {
+                path.push(seg);
+            }
+        }
+        Ok(url)
+    }
 }
 
 #[async_trait]
 impl StorageClient for LogosStorageRest {
     async fn upload(&self, data: &[u8]) -> Result<String> {
-        let url = format!("{}/api/storage/v1/data", self.base_url);
+        let url = self.build_url(&["api", "storage", "v1", "data"])?;
         let resp = self
             .http
-            .post(&url)
+            .post(url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(data.to_vec())
             .send()
@@ -99,34 +165,67 @@ impl StorageClient for LogosStorageRest {
     }
 
     async fn download(&self, cid: &str) -> Result<Vec<u8>> {
-        let cid_trimmed = cid.trim();
-        if cid_trimmed.is_empty() {
-            return Err(SdkError::Storage("CID cannot be empty".into()));
-        }
-        let url = format!(
-            "{}/api/storage/v1/data/{cid_trimmed}/network/stream",
-            self.base_url
-        );
-        let resp = self
+        self.download_bounded(cid, MAX_SOURCE_ARCHIVE_BYTES).await
+    }
+
+    async fn download_bounded(&self, cid: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let safe_cid = validate_cid(cid)?;
+        let url = self.build_url(&[
+            "api", "storage", "v1", "data", safe_cid, "network", "stream",
+        ])?;
+        let mut resp = self
             .http
-            .get(&url)
+            .get(url.clone())
             .send()
             .await
             .map_err(|e| SdkError::Storage(format!("GET {url}: {e}")))?;
 
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| SdkError::Storage(format!("reading bytes from {url}: {e}")))?;
         if !status.is_success() {
-            let preview = String::from_utf8_lossy(&bytes);
+            let mut preview_buf = Vec::new();
+            const MAX_ERR_PREVIEW: usize = 4096;
+            while preview_buf.len() < MAX_ERR_PREVIEW {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remaining = MAX_ERR_PREVIEW - preview_buf.len();
+                        let take = chunk.len().min(remaining);
+                        preview_buf.extend_from_slice(&chunk[..take]);
+                        if chunk.len() >= remaining {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            let preview = String::from_utf8_lossy(&preview_buf);
             return Err(SdkError::Storage(format!(
                 "GET {url} returned HTTP {status}: {}",
                 preview.trim()
             )));
         }
-        Ok(bytes.to_vec())
+
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(SdkError::Storage(format!(
+                    "GET {url} content-length {len} exceeds max size {max_bytes} bytes"
+                )));
+            }
+        }
+
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| SdkError::Storage(format!("reading bytes from {url}: {e}")))?
+        {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(SdkError::Storage(format!(
+                    "GET {url} response exceeded max size {max_bytes} bytes"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
     }
 }
 
@@ -148,19 +247,6 @@ impl LocalDir {
     pub fn root(&self) -> &Path {
         &self.root
     }
-
-    fn validate_cid(cid: &str) -> Result<&str> {
-        let trimmed = cid.trim();
-        if trimmed.is_empty()
-            || trimmed.contains('/')
-            || trimmed.contains('\\')
-            || trimmed.contains("..")
-            || trimmed.contains('\0')
-        {
-            return Err(SdkError::Storage(format!("invalid local CID '{cid}'")));
-        }
-        Ok(trimmed)
-    }
 }
 
 #[async_trait]
@@ -174,7 +260,7 @@ impl StorageClient for LocalDir {
     }
 
     async fn download(&self, cid: &str) -> Result<Vec<u8>> {
-        let safe = Self::validate_cid(cid)?;
+        let safe = validate_cid(cid)?;
         let path = self.root.join(safe);
         tokio::fs::read(&path).await.map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -183,6 +269,38 @@ impl StorageClient for LocalDir {
                 SdkError::Io(e)
             }
         })
+    }
+
+    async fn download_bounded(&self, cid: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let safe = validate_cid(cid)?;
+        let path = self.root.join(safe);
+        let meta = tokio::fs::metadata(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SdkError::Storage(format!("CID '{safe}' not found in {}", self.root.display()))
+            } else {
+                SdkError::Io(e)
+            }
+        })?;
+        if meta.len() > max_bytes as u64 {
+            return Err(SdkError::Storage(format!(
+                "local artifact '{safe}' exceeds max size ({} > {max_bytes} bytes)",
+                meta.len()
+            )));
+        }
+        let bytes = tokio::fs::read(&path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                SdkError::Storage(format!("CID '{safe}' not found in {}", self.root.display()))
+            } else {
+                SdkError::Io(e)
+            }
+        })?;
+        if bytes.len() > max_bytes {
+            return Err(SdkError::Storage(format!(
+                "local artifact '{safe}' exceeds max size ({} > {max_bytes} bytes)",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
     }
 }
 
@@ -232,9 +350,10 @@ pub async fn publish_source_archive<S: StorageClient + ?Sized>(
 /// from `repo_dir` and uploads it to storage.
 pub async fn publish_source<S: StorageClient + ?Sized>(
     storage: &S,
-    repo_dir: &Path,
+    repo_dir: impl AsRef<Path>,
     commit: &str,
 ) -> Result<PublishedArtifact> {
+    let repo_dir = repo_dir.as_ref();
     let commit = commit.trim();
     if commit.is_empty() || commit.starts_with('-') {
         return Err(SdkError::Validation(format!(
@@ -247,6 +366,7 @@ pub async fn publish_source<S: StorageClient + ?Sized>(
         .arg("archive")
         .arg("--format=tar.gz")
         .arg(commit)
+        .kill_on_drop(true)
         .output()
         .await?;
     if !output.status.success() {
@@ -333,7 +453,9 @@ mod tests {
             .to_owned();
 
         let store = LocalDir::new(dir.path().join("store")).unwrap();
-        let artifact = publish_source(&store, &repo, &sha).await.unwrap();
+        let artifact = publish_source(&store, repo.to_str().unwrap(), &sha)
+            .await
+            .unwrap();
         assert!(artifact.bytes_len > 0);
         let downloaded = store.download(&artifact.cid).await.unwrap();
         assert_eq!(sha256_bytes(&downloaded), artifact.sha256);
@@ -342,5 +464,108 @@ mod tests {
         assert!(publish_source(&store, &repo, "--output=/tmp/x")
             .await
             .is_err());
+    }
+
+    #[test]
+    fn validate_cid_rejects_traversal_and_url_injection() {
+        assert_eq!(
+            validate_cid("z4etP5sampleCid_1-2").unwrap(),
+            "z4etP5sampleCid_1-2"
+        );
+        assert_eq!(validate_cid("  local-abcd  ").unwrap(), "local-abcd");
+
+        for bad in [
+            "",
+            "   ",
+            "../escape",
+            "../../debug/info#",
+            "cid?x=1",
+            "cid#frag",
+            "a/b",
+            "a\\b",
+            "cid%2f",
+            "a b",
+            "foo.bar",
+            "cid@host",
+            "cid\n",
+        ] {
+            assert!(validate_cid(bad).is_err(), "expected invalid CID: {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn local_dir_download_bounded_rejects_oversized() {
+        let dir = tempdir().unwrap();
+        let store = LocalDir::new(dir.path()).unwrap();
+        let payload = vec![b'x'; 32];
+        let cid = store.upload(&payload).await.unwrap();
+        assert_eq!(store.download_bounded(&cid, 32).await.unwrap(), payload);
+        assert!(matches!(
+            store.download_bounded(&cid, 31).await,
+            Err(SdkError::Storage(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn logos_storage_rest_download_bounded_enforces_limit_and_validates_cid() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut req_buf = [0u8; 1024];
+                let n = stream.read(&mut req_buf).await.unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let resp = if first_line.contains("/ok-cid/") {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                        .to_vec()
+                } else if first_line.contains("/big-cid/") {
+                    let body = vec![b'A'; 64];
+                    let mut out = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    out.extend_from_slice(&body);
+                    out
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found"
+                        .to_vec()
+                };
+                let _ = stream.write_all(&resp).await;
+            }
+        });
+
+        let client = LogosStorageRest::new(format!("http://{addr}")).unwrap();
+
+        // Malicious CID rejected before any HTTP call
+        assert!(matches!(
+            client.download_bounded("../../debug/info#", 1024).await,
+            Err(SdkError::Storage(_))
+        ));
+        assert!(LogosStorageRest::new("ftp://example.com").is_err());
+
+        // Valid small download
+        assert_eq!(
+            client.download_bounded("ok-cid", 10).await.unwrap(),
+            b"hello"
+        );
+        // Oversized download rejected
+        assert!(matches!(
+            client.download_bounded("big-cid", 16).await,
+            Err(SdkError::Storage(_))
+        ));
+        // HTTP 404 handled cleanly
+        assert!(matches!(
+            client.download_bounded("missing-cid", 1024).await,
+            Err(SdkError::Storage(_))
+        ));
+
+        server.await.unwrap();
     }
 }
