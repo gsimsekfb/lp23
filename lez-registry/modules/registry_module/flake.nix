@@ -2,6 +2,8 @@
   description = "LEZ Program Registry universal Logos core module";
 
   nixConfig = {
+    cores = 4;
+    max-jobs = 1;
     extra-substituters = [
       "https://cache.nix.logos.co/public"
       "https://logos-co.cachix.org"

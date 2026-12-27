@@ -186,7 +186,11 @@ pub struct VerifyOptions {
     pub store_path: Option<PathBuf>,
     /// Allow falling back to `source_url` + `commit` if `code_cid` is missing or download fails.
     pub allow_git_fallback: bool,
-    /// `CARGO_BUILD_JOBS` passed to `cargo risczero build` (default `4`).
+    /// Parallel cargo build jobs for `cargo risczero build` (default `4`).
+    ///
+    /// Configures `[build].jobs` in `.cargo/config.toml` inside the temporary Docker build
+    /// context (since `cargo risczero build` does not forward `CARGO_BUILD_JOBS` into the
+    /// container) and also sets `CARGO_BUILD_JOBS` on the host command.
     pub build_jobs: u32,
     /// Whether to persist a matching verification into `verified.json`.
     pub write_store: bool,
@@ -474,6 +478,113 @@ fn now_epoch_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return &line[..idx],
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn set_cargo_build_jobs_toml(existing: &str, jobs: u32) -> String {
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let mut seen_any_table = false;
+    let mut in_build_section = false;
+    let mut build_header_idx: Option<usize> = None;
+    let mut build_jobs_idx: Option<usize> = None;
+    let mut top_level_build_jobs_idx: Option<usize> = None;
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = strip_toml_comment(line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            seen_any_table = true;
+            if trimmed.starts_with("[[") {
+                in_build_section = false;
+            } else {
+                let table_name = trimmed[1..trimmed.len() - 1].trim();
+                if table_name == "build" {
+                    build_header_idx = Some(idx);
+                    in_build_section = true;
+                } else {
+                    in_build_section = false;
+                }
+            }
+        } else if let Some((key, _)) = trimmed.split_once('=') {
+            let key = key.trim();
+            if in_build_section && key == "jobs" {
+                build_jobs_idx = Some(idx);
+            } else if !seen_any_table && key == "build.jobs" {
+                top_level_build_jobs_idx = Some(idx);
+            }
+        }
+    }
+
+    if let Some(header_idx) = build_header_idx {
+        if let Some(jobs_idx) = build_jobs_idx {
+            lines[jobs_idx] = format!("jobs = {jobs}");
+        } else {
+            lines.insert(header_idx + 1, format!("jobs = {jobs}"));
+        }
+    } else if let Some(jobs_idx) = top_level_build_jobs_idx {
+        lines[jobs_idx] = format!("build.jobs = {jobs}");
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push("[build]".to_owned());
+        lines.push(format!("jobs = {jobs}"));
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+fn configure_docker_cargo_jobs(src_dir: &Path, jobs: u32) -> Result<()> {
+    let cargo_dir = src_dir.join(".cargo");
+    let config_toml = cargo_dir.join("config.toml");
+    let legacy_config = cargo_dir.join("config");
+    let target_path = if !config_toml.exists() && legacy_config.exists() {
+        legacy_config
+    } else {
+        config_toml
+    };
+
+    std::fs::create_dir_all(&cargo_dir)?;
+    let existing = match std::fs::read_to_string(&target_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(SdkError::Io(e)),
+    };
+    let updated = set_cargo_build_jobs_toml(&existing, jobs);
+    std::fs::write(&target_path, updated)?;
+    Ok(())
+}
+
 /// Rebuilds `entry`'s recorded source in the pinned RISC0 Docker container, compares its
 /// `ImageID` against the on-chain program-loader header, and optionally writes `verified.json`.
 pub async fn verify_entry<R: SequencerRpc + ?Sized, S: StorageClient + ?Sized>(
@@ -504,7 +615,9 @@ pub async fn verify_entry<R: SequencerRpc + ?Sized, S: StorageClient + ?Sized>(
         )));
     }
 
-    let jobs = opts.build_jobs.max(1).to_string();
+    let jobs_num = opts.build_jobs.max(1);
+    configure_docker_cargo_jobs(src_dir, jobs_num)?;
+    let jobs = jobs_num.to_string();
     let docker_tag = entry.fields.build.docker_tag.trim();
     let bin_name = entry.fields.build.bin_name.trim();
 
@@ -729,5 +842,59 @@ mod tests {
         // Upgrade changes on-chain image_id -> previous verification does not match!
         assert!(store.get(prog, &img2).unwrap().is_none());
         assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn set_cargo_build_jobs_toml_handles_all_cases() {
+        assert_eq!(set_cargo_build_jobs_toml("", 4), "[build]\njobs = 4\n");
+
+        let build_no_jobs =
+            "[build]\ntarget = \"riscv32im-risc0-zkvm-elf\"\n\n[net]\ngit-fetch-with-cli = true\n";
+        assert_eq!(
+            set_cargo_build_jobs_toml(build_no_jobs, 4),
+            "[build]\njobs = 4\ntarget = \"riscv32im-risc0-zkvm-elf\"\n\n[net]\ngit-fetch-with-cli = true\n"
+        );
+
+        let build_with_jobs = "# header\n[build] # section comment\njobs = 16 # all cores\nrustc-wrapper = \"sccache\"\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n";
+        assert_eq!(
+            set_cargo_build_jobs_toml(build_with_jobs, 4),
+            "# header\n[build] # section comment\njobs = 4\nrustc-wrapper = \"sccache\"\n\n[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n"
+        );
+
+        let other_table_only = "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n";
+        assert_eq!(
+            set_cargo_build_jobs_toml(other_table_only, 4),
+            "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n\n[build]\njobs = 4\n"
+        );
+
+        let top_level_dotted = "build.jobs = 8\n\n[net]\noffline = false\n";
+        assert_eq!(
+            set_cargo_build_jobs_toml(top_level_dotted, 4),
+            "build.jobs = 4\n\n[net]\noffline = false\n"
+        );
+    }
+
+    #[test]
+    fn configure_docker_cargo_jobs_creates_and_respects_legacy_config() {
+        let dir = tempdir().unwrap();
+        configure_docker_cargo_jobs(dir.path(), 4).unwrap();
+        let cfg_toml = dir.path().join(".cargo/config.toml");
+        assert_eq!(
+            std::fs::read_to_string(&cfg_toml).unwrap(),
+            "[build]\njobs = 4\n"
+        );
+
+        let legacy_dir = tempdir().unwrap();
+        let legacy_cargo = legacy_dir.path().join(".cargo");
+        std::fs::create_dir_all(&legacy_cargo).unwrap();
+        let legacy_cfg = legacy_cargo.join("config");
+        std::fs::write(&legacy_cfg, "[build]\njobs = 12\n").unwrap();
+
+        configure_docker_cargo_jobs(legacy_dir.path(), 3).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&legacy_cfg).unwrap(),
+            "[build]\njobs = 3\n"
+        );
+        assert!(!legacy_cargo.join("config.toml").exists());
     }
 }

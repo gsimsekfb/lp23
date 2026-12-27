@@ -2,6 +2,8 @@
   description = "LEZ Program Registry — host client module and FFI";
 
   nixConfig = {
+    cores = 4;
+    max-jobs = 1;
     extra-substituters = [
       "https://cache.nix.logos.co/public"
       "https://logos-co.cachix.org"
@@ -57,6 +59,7 @@
             pname = "registry_ffi";
             version = "0.1.0";
             cargoExtraArgs = "-p registry_ffi";
+            CARGO_BUILD_JOBS = "4";
             doCheck = false;
           };
           cargoArtifacts = craneLib.buildDepsOnly commonArgs;
