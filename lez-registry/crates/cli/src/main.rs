@@ -1,9 +1,8 @@
-use clap::Parser;
 use lez_registry_cli::{exit_code, output::ErrorJson, Cli};
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::parse_cli();
     let json = cli.json;
 
     if let Err(err) = lez_registry_cli::run(cli).await {

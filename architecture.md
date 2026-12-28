@@ -11,10 +11,11 @@ flowchart TB
     end
 
     subgraph Registry["Our deliverable: lez-registry"]
-        MOD["Logos Core Module<br/>(mkLogosModule, C++ over registry_ffi)"]
+        MOD["Logos Core Module<br/>(mkLogosModule, C++ universal)"]
+        FFI["registry_ffi<br/>(Rust C ABI)"]
         SDK["Rust SDK<br/>resolve / list / search / register / verify"]
         CLI["CLI: lez-registry<br/>register, update, get, list, search, verify"]
-        MOD --> SDK
+        MOD --> FFI
         CLI --> SDK
     end
 
@@ -22,7 +23,8 @@ flowchart TB
 
     subgraph Logos["Logos stack"]
         CORE["Logos Core / Basecamp<br/>(hosts modules, lgpd package manager)"]
-        STM["storage_module"]
+        LEZC["lez_core<br/>(wallet, reads, tx submit)"]
+        STM["storage_module<br/>(optional)"]
         STO[("Logos Storage<br/>IDL JSON + source tarball, by CID")]
         subgraph LEZ["LEZ zone (testnet 0.4)"]
             SEQ["Sequencer / node RPC"]
@@ -35,14 +37,17 @@ flowchart TB
     end
 
     MOD -.runs inside.-> CORE
+    MOD -->|"reads / send txs"| LEZC
+    LEZC --> SEQ
+    MOD -->|"optional IDL I/O"| STM
     CAT -.install via lgpd.-> CORE
     SDK -->|"read entries / send txs"| SEQ
-    SDK -->|"upload / fetch IDL + source"| STM
+    SDK -->|"REST"| STO
     STM --> STO
     CLI -->|"REST"| STO
 
     subgraph Verify["Source verification (local, no trusted party)"]
-        V["Fetch source (CID, git fallback)<br/>docker build, pinned tag, no network"]
+        V["Fetch source (CID, git fallback)<br/>cargo risczero build (pinned tag, --locked)"]
         V --> CMP{"ImageID == on-chain header?"}
         CMP -->|yes| MARK["Mark 'locally verified'"]
     end

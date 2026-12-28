@@ -160,7 +160,7 @@ LEZ_REGISTRY_PROGRAM_ID=<deployed_registry_id> \
   logoscore --config-dir /tmp/lc_cfg -m "$MODS" --persistence-path /tmp/lc_data daemon &
 logoscore --config-dir /tmp/lc_cfg load-module lez_core
 logoscore --config-dir /tmp/lc_cfg load-module lez_registry_module
-logoscore --config-dir /tmp/lc_cfg call lez_core open "$WAL_HOME/wallet_config.json" "$WAL_HOME/storage.json" "" true
+logoscore --config-dir /tmp/lc_cfg call lez_core open "$LEE_WALLET_HOME_DIR/wallet_config.json" "$LEE_WALLET_HOME_DIR/storage.json" "" true
 logoscore --config-dir /tmp/lc_cfg call lez_registry_module programInfo
 logoscore --config-dir /tmp/lc_cfg call lez_registry_module list
 logoscore --config-dir /tmp/lc_cfg call lez_registry_module search "lez-registry" "" ""
@@ -190,8 +190,9 @@ This repository sends **no telemetry or analytics**. The only network endpoints 
 cd lez-registry
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --no-deps -j 4 -- -D warnings
-cargo test --workspace -j 4
+cargo test --workspace -j 4                                # passes on a clean checkout (no Docker required)
 ./scripts/check-idl.sh
+./scripts/build-guest.sh --check                           # required before E2E
 cargo build -p lez-registry-cli -j 4 && cargo test -p lez-registry-e2e -j 4 -- --ignored --nocapture
 ```
 

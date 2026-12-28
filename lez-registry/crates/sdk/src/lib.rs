@@ -21,6 +21,7 @@ pub use address::{
     slot_pda, slot_seed, tp_pda, tp_seed, RegistryAddresses,
 };
 pub use client::{IdlStatus, IdlUnavailableReason, RegistryClient, ResolvedEntry, ResolvedProgram};
+pub use common::HashType;
 pub use error::{Result, SdkError};
 pub use lee_core::account::AccountId;
 pub use registry_core::{

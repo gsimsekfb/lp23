@@ -9,9 +9,9 @@ use futures::{stream, StreamExt};
 use lez_registry_sdk::{
     build_register_mentions, encode_register, encode_update, entry_pda_for,
     open_wallet_with_client, parse_account_id, parse_hash32_hex, publish_idl, publish_source,
-    publish_source_archive, AccountId, BuildConfig, Fields, Kind, LezWallet, ProgramHeaderInfo,
-    PublishedArtifact, RegistryClient, SdkError, SearchQuery, SequencerHttpClient, StorageClient,
-    VerifiedStore, VerifyOptions,
+    publish_source_archive, AccountId, BuildConfig, Fields, HashType, Kind, LezWallet,
+    ProgramHeaderInfo, PublishedArtifact, RegistryClient, SdkError, SearchQuery,
+    SequencerHttpClient, SequencerRpc, StorageClient, VerifiedStore, VerifyOptions,
 };
 use tokio::process::Command as TokioCommand;
 use wallet::{
@@ -46,7 +46,7 @@ fn require_registry_id(cli: &Cli) -> Result<AccountId, CliError> {
 fn connect_client(cli: &Cli) -> Result<(CliClient, SequencerHttpClient), CliError> {
     let registry_id = require_registry_id(cli)?;
     let rpc = SequencerHttpClient::new(&cli.sequencer_url)?;
-    let storage = CliStorage::from_config(&cli.storage_url, cli.storage_dir.as_deref())?;
+    let storage = CliStorage::from_cli(cli)?;
     let mut client = RegistryClient::new(registry_id, rpc.clone(), storage);
     if let Some(ref p) = cli.verified_store {
         client = client.with_verified_store(p);
@@ -63,11 +63,42 @@ fn resolve_account_arg(wallet: &LezWallet, raw: &str) -> Result<AccountId, CliEr
         return Ok(id);
     }
     match wallet.storage().resolve_label(&Label::new(raw)) {
-        Some(AccountIdWithPrivacy::Public(id) | AccountIdWithPrivacy::Private(id)) => Ok(id),
+        Some(AccountIdWithPrivacy::Public(id)) => Ok(id),
+        Some(AccountIdWithPrivacy::Private(_)) => Err(CliError::Usage(format!(
+            "'{raw}' resolves to a private account; registry operations require a public account"
+        ))),
         None => Err(CliError::Usage(format!(
             "'{raw}' is neither a valid base58 AccountId nor a known wallet label"
         ))),
     }
+}
+
+async fn verify_unauthorised_tx_reverted(
+    client: &CliClient,
+    tx_hash: HashType,
+    block_id: u64,
+    action: &str,
+) -> Result<(), CliError> {
+    const MAX_ATTEMPTS: usize = 10;
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+    for attempt in 0..MAX_ATTEMPTS {
+        if let Some(receipt) = client.rpc().get_transaction_receipt(tx_hash).await? {
+            if !receipt.success {
+                return Err(CliError::Refused(format!(
+                    "unauthorised {action} tx {tx_hash} reverted on block {block_id}"
+                )));
+            }
+            return Err(CliError::UnexpectedAcceptance(format!(
+                "SECURITY: unauthorised {action} tx {tx_hash} unexpectedly SUCCEEDED on block {block_id}"
+            )));
+        }
+        if attempt + 1 < MAX_ATTEMPTS {
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+    Err(CliError::UnexpectedAcceptance(format!(
+        "unauthorised {action} tx {tx_hash} was submitted on block {block_id} but receipt was unavailable"
+    )))
 }
 
 fn wallet_has_public_key(wallet: &LezWallet, id: AccountId) -> bool {
@@ -181,9 +212,7 @@ pub fn merge_update_fields(
         next.idl_sha256 = idl.sha256;
     } else if let Some(ref cid) = args.idl_cid {
         next.idl_cid.clone_from(cid);
-        if let Some(sha) = parsed_idl_sha256 {
-            next.idl_sha256 = sha;
-        }
+        next.idl_sha256 = parsed_idl_sha256.unwrap_or([0u8; 32]);
     } else if let Some(sha) = parsed_idl_sha256 {
         next.idl_sha256 = sha;
     }
@@ -249,15 +278,98 @@ async fn cmd_register(cli: &Cli, args: &RegisterArgs) -> Result<(), CliError> {
         None => None,
     };
 
+    let parsed_idl_sha256 = args
+        .idl_sha256
+        .as_deref()
+        .map(parse_hash32_hex)
+        .transpose()?;
+    let parsed_claimed_image_id = args
+        .claimed_image_id
+        .as_deref()
+        .map(parse_hash32_hex)
+        .transpose()?;
+
+    // Pre-check wallet authorization and non-upload fields before mutating storage.
+    let unauth_deployer =
+        args.deployer && (signer != program_id || !wallet_has_public_key(&wallet, program_id));
+    if !unauth_deployer && !wallet_has_public_key(&wallet, signer) {
+        return Err(CliError::Usage(format!(
+            "wallet does not hold signing key for {signer}; pass --signer <acct> for a third-party entry"
+        )));
+    }
+
+    let precheck_fields = Fields {
+        name: args.name.clone(),
+        version: args.version.clone(),
+        author_name: args.author_name.clone(),
+        description: args.description.clone(),
+        tags: args.tags.clone(),
+        idl_cid: args.idl_cid.clone().unwrap_or_default(),
+        idl_sha256: parsed_idl_sha256.unwrap_or([0u8; 32]),
+        code_cid: args.code_cid.clone().unwrap_or_default(),
+        source_url: args.source_url.clone(),
+        commit: args.commit.clone().unwrap_or_default(),
+        build: BuildConfig {
+            docker_tag: args.build_tag.clone(),
+            manifest_path: args.manifest.clone(),
+            bin_name: args.bin.clone(),
+        },
+        claimed_image_id: parsed_claimed_image_id.unwrap_or([0u8; 32]),
+    };
+    precheck_fields.validate().map_err(SdkError::from)?;
+
+    // Explicit --deployer mode: if signer does not control the program header key,
+    // submit an unsigned deployer tx targeting (program_id, REG) without uploading artifacts.
+    if unauth_deployer {
+        let effective_payer = fee_payer.or_else(|| (signer != program_id).then_some(signer));
+        let Some(payer) = effective_payer else {
+            return Err(CliError::Refused(format!(
+                "cannot create deployer entry for {program_id}: signer does not control program header key"
+            )));
+        };
+
+        let slot = match args.slot {
+            Some(s) => s,
+            None => client.find_next_empty_slot().await?,
+        };
+        let ts = client.current_timestamp_ms().await?;
+        let mentions =
+            build_register_mentions(client.registry_id(), program_id, program_id, slot, false);
+        let payload = encode_register(program_id, slot, ts, precheck_fields)?;
+
+        match wallet
+            .send_pub_tx_paid_by(mentions, 0, payload, Some(payer))
+            .await
+        {
+            Err(ExecutionFailureKind::SimulatedRevert(reason)) => {
+                return Err(CliError::Refused(format!(
+                    "unauthorised deployer registration refused in simulation: {reason}"
+                )));
+            }
+            Err(other) => {
+                return Err(CliError::Sdk(SdkError::Wallet(format!("{other:#}"))));
+            }
+            Ok(tx_hash) => {
+                let (_, block_id) = wallet.poll_transaction(tx_hash).await.map_err(|e| {
+                    CliError::Sdk(SdkError::Wallet(format!("polling tx {tx_hash}: {e:#}")))
+                })?;
+                verify_unauthorised_tx_reverted(
+                    &client,
+                    tx_hash,
+                    block_id,
+                    "deployer registration",
+                )
+                .await?;
+            }
+        }
+    }
+
     let (idl_cid, idl_sha256) = if let Some(ref path) = args.idl {
         let art = upload_idl(client.storage(), path).await?;
         (art.cid, art.sha256)
     } else {
         let cid = args.idl_cid.clone().unwrap_or_default();
-        let sha = match &args.idl_sha256 {
-            Some(h) => parse_hash32_hex(h)?,
-            None => [0u8; 32],
-        };
+        let sha = parsed_idl_sha256.unwrap_or([0u8; 32]);
         (cid, sha)
     };
 
@@ -277,8 +389,8 @@ async fn cmd_register(cli: &Cli, args: &RegisterArgs) -> Result<(), CliError> {
         )
     };
 
-    let claimed_image_id = match &args.claimed_image_id {
-        Some(hex) => parse_hash32_hex(hex)?,
+    let claimed_image_id = match parsed_claimed_image_id {
+        Some(img) => img,
         None => client
             .get_header(program_id)
             .await?
@@ -304,54 +416,6 @@ async fn cmd_register(cli: &Cli, args: &RegisterArgs) -> Result<(), CliError> {
         claimed_image_id,
     };
     fields.validate().map_err(SdkError::from)?;
-
-    // Explicit --deployer mode: if signer does not control the program header key,
-    // submit an unsigned deployer tx targeting (program_id, REG) so the sequencer refuses it.
-    if args.deployer && (signer != program_id || !wallet_has_public_key(&wallet, program_id)) {
-        let effective_payer = fee_payer.or_else(|| (signer != program_id).then_some(signer));
-        let Some(payer) = effective_payer else {
-            return Err(CliError::Refused(format!(
-                "cannot create deployer entry for {program_id}: signer does not control program header key"
-            )));
-        };
-
-        let slot = match args.slot {
-            Some(s) => s,
-            None => client.find_next_empty_slot().await?,
-        };
-        let ts = client.current_timestamp_ms().await?;
-        let mentions =
-            build_register_mentions(client.registry_id(), program_id, program_id, slot, false);
-        let payload = encode_register(program_id, slot, ts, fields)?;
-
-        match wallet
-            .send_pub_tx_paid_by(mentions, 0, payload, Some(payer))
-            .await
-        {
-            Err(ExecutionFailureKind::SimulatedRevert(reason)) => {
-                return Err(CliError::Refused(format!(
-                    "unauthorised deployer registration refused in simulation: {reason}"
-                )));
-            }
-            Err(other) => {
-                return Err(CliError::Sdk(SdkError::Wallet(format!("{other:#}"))));
-            }
-            Ok(tx_hash) => {
-                let (_, block_id) = wallet.poll_transaction(tx_hash).await.map_err(|e| {
-                    CliError::Sdk(SdkError::Wallet(format!("polling tx {tx_hash}: {e:#}")))
-                })?;
-                return Err(CliError::Refused(format!(
-                    "unexpectedly submitted unauthorised deployer tx {tx_hash} (block {block_id})"
-                )));
-            }
-        }
-    }
-
-    if !wallet_has_public_key(&wallet, signer) {
-        return Err(CliError::Usage(format!(
-            "wallet does not hold signing key for {signer}; pass --signer <acct> for a third-party entry"
-        )));
-    }
 
     let receipt = match args.slot {
         Some(slot) => {
@@ -459,9 +523,8 @@ async fn cmd_update(cli: &Cli, args: &UpdateArgs) -> Result<(), CliError> {
                 let (_, block_id) = wallet.poll_transaction(tx_hash).await.map_err(|e| {
                     CliError::Sdk(SdkError::Wallet(format!("polling tx {tx_hash}: {e:#}")))
                 })?;
-                return Err(CliError::Refused(format!(
-                    "unexpectedly submitted unauthorised deployer update tx {tx_hash} (block {block_id})"
-                )));
+                verify_unauthorised_tx_reverted(&client, tx_hash, block_id, "deployer update")
+                    .await?;
             }
         }
     }
@@ -773,6 +836,23 @@ mod tests {
         assert_eq!(merged2.code_cid, "new-src");
         assert_eq!(merged2.commit, "2222");
         assert_eq!(merged2.claimed_image_id, [7; 32]);
+
+        // Updating --idl-cid without --idl-sha256 resets stale idl_sha256 to zeros
+        let cli_cid = Cli::try_parse_from([
+            "lez-registry",
+            "update",
+            "--program",
+            "p",
+            "--idl-cid",
+            "other-idl-cid",
+        ])
+        .unwrap();
+        let Command::Update(args_cid) = cli_cid.command else {
+            panic!("expected Update");
+        };
+        let merged_cid = merge_update_fields(&base, &args_cid, None, None, None, None);
+        assert_eq!(merged_cid.idl_cid, "other-idl-cid");
+        assert_eq!(merged_cid.idl_sha256, [0u8; 32]);
     }
 
     #[tokio::test]

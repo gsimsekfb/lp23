@@ -552,8 +552,8 @@ pub fn print_verified_list(store_path: &str, records: &[VerifiedRecord], json: b
         "PROGRAM_ID", "IMAGE_ID", "STATUS"
     );
     for rec in records {
-        let short_img = if rec.image_id.len() > 16 {
-            format!("{}..", &rec.image_id[..14])
+        let short_img = if rec.image_id.chars().count() > 16 {
+            format!("{}..", rec.image_id.chars().take(14).collect::<String>())
         } else {
             rec.image_id.clone()
         };

@@ -107,7 +107,9 @@ start_localnet() {
 
   stop_localnet
   mkdir -p "$DIR"
-  rm -rf "$DIR/sequencer_home" "$DIR/wallet_home" "$DIR/sequencer.log" "$DIR/env.sh"
+  rm -rf "$DIR/sequencer_home" "$DIR/wallet_home" "$DIR/storage_dir" "$DIR/sequencer.log" "$DIR/env.sh"
+
+  trap 'stop_localnet' ERR INT TERM
 
   echo "Setting up standalone sequencer in $DIR/sequencer_home..."
   sequencer_service setup "$DIR/sequencer_home" \
@@ -169,40 +171,52 @@ EOF
   local storage_env_line=""
   if [ "$NO_STORAGE" -eq 0 ]; then
     local cname="lez-reg-storage-$$-$STORAGE_PORT"
-    if command -v docker >/dev/null 2>&1 && docker run -d --rm \
-      --name "$cname" \
-      -p "127.0.0.1:$STORAGE_PORT:8080" \
-      "$STORAGE_IMAGE" \
-      storage --api-bindaddr=0.0.0.0 --api-port=8080 --nat=extip:127.0.0.1 >/dev/null 2>&1; then
-      echo "$cname" > "$DIR/storage.container"
-      echo "Waiting for Logos Storage REST API on 127.0.0.1:$STORAGE_PORT..."
-      if wait_for_http "http://127.0.0.1:$STORAGE_PORT/api/storage/v1/data" 30; then
-        storage_env_line="export LOGOS_STORAGE_URL=\"http://127.0.0.1:$STORAGE_PORT\""
-      else
-        echo "WARNING: Logos Storage container did not answer within 30s." >&2
-        docker rm -f "$cname" >/dev/null 2>&1 || true
-        rm -f "$DIR/storage.container"
-        if [ "$STORAGE_FALLBACK" -eq 1 ]; then
-          mkdir -p "$DIR/storage_dir"
-          storage_env_line="export LEZ_STORAGE_DIR=\"$DIR/storage_dir\""
-          echo "Falling back to local directory storage: $DIR/storage_dir" >&2
+    local docker_err=""
+    if command -v docker >/dev/null 2>&1; then
+      if docker_err="$(docker run -d --rm \
+        --name "$cname" \
+        -p "127.0.0.1:$STORAGE_PORT:8080" \
+        "$STORAGE_IMAGE" \
+        storage --api-bindaddr=0.0.0.0 --api-port=8080 --nat=extip:127.0.0.1 2>&1 >/dev/null)"; then
+        echo "$cname" > "$DIR/storage.container"
+        echo "Waiting for Logos Storage REST API on 127.0.0.1:$STORAGE_PORT..."
+        if wait_for_http "http://127.0.0.1:$STORAGE_PORT/api/storage/v1/data" 30; then
+          storage_env_line=$'export LOGOS_STORAGE_URL="http://127.0.0.1:'"$STORAGE_PORT"$'"\nunset LEZ_STORAGE_DIR'
         else
-          stop_localnet
-          exit 1
+          echo "WARNING: Logos Storage container did not answer within 30s." >&2
+          docker rm -f "$cname" >/dev/null 2>&1 || true
+          rm -f "$DIR/storage.container"
+          if [ "$STORAGE_FALLBACK" -eq 1 ]; then
+            mkdir -p "$DIR/storage_dir"
+            storage_env_line=$'export LEZ_STORAGE_DIR="'"$DIR"$'/storage_dir"\nunset LOGOS_STORAGE_URL'
+            echo "Falling back to local directory storage: $DIR/storage_dir" >&2
+          else
+            stop_localnet
+            exit 1
+          fi
         fi
+      elif [ "$STORAGE_FALLBACK" -eq 1 ]; then
+        echo "WARNING: docker run failed: $docker_err" >&2
+        mkdir -p "$DIR/storage_dir"
+        storage_env_line=$'export LEZ_STORAGE_DIR="'"$DIR"$'/storage_dir"\nunset LOGOS_STORAGE_URL'
+        echo "Docker storage unavailable; falling back to local directory storage: $DIR/storage_dir" >&2
+      else
+        echo "ERROR: failed to start Docker container $STORAGE_IMAGE: $docker_err (pass --no-storage or --storage-fallback)" >&2
+        stop_localnet
+        exit 1
       fi
     elif [ "$STORAGE_FALLBACK" -eq 1 ]; then
       mkdir -p "$DIR/storage_dir"
-      storage_env_line="export LEZ_STORAGE_DIR=\"$DIR/storage_dir\""
-      echo "Docker storage unavailable; falling back to local directory storage: $DIR/storage_dir" >&2
+      storage_env_line=$'export LEZ_STORAGE_DIR="'"$DIR"$'/storage_dir"\nunset LOGOS_STORAGE_URL'
+      echo "Docker unavailable; falling back to local directory storage: $DIR/storage_dir" >&2
     else
-      echo "ERROR: failed to start Docker container $STORAGE_IMAGE (pass --no-storage or --storage-fallback)" >&2
+      echo "ERROR: docker not found for $STORAGE_IMAGE (pass --no-storage or --storage-fallback)" >&2
       stop_localnet
       exit 1
     fi
   else
     mkdir -p "$DIR/storage_dir"
-    storage_env_line="export LEZ_STORAGE_DIR=\"$DIR/storage_dir\""
+    storage_env_line=$'export LEZ_STORAGE_DIR="'"$DIR"$'/storage_dir"\nunset LOGOS_STORAGE_URL'
   fi
 
   cat > "$DIR/env.sh" <<EOF
@@ -213,6 +227,8 @@ export LEZ_FEE_PAYER="$ACCT1_ID"
 export LEZ_THIRD_PARTY_AUTHOR="$ACCT2_ID"
 $storage_env_line
 EOF
+
+  trap - ERR INT TERM
 
   echo "Localnet ready. Source env with:"
   echo "  source $DIR/env.sh"

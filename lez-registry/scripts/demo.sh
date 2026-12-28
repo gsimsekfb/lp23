@@ -141,24 +141,13 @@ spel program-info "$REG_ID" --verify "$BIN"
 step "6. Prepare clean source snapshot and self-register as Deployer"
 SRC_REPO="$TMPDIR_DEMO/src-repo"
 mkdir -p "$SRC_REPO"
-for rel in \
-  Cargo.toml \
-  Cargo.lock \
-  programs/registry/core/Cargo.toml \
-  programs/registry/core/src/lib.rs \
-  programs/registry/core/src/error.rs \
-  programs/registry/core/src/limits.rs \
-  programs/registry/core/src/seeds.rs \
-  programs/registry/core/src/types.rs \
-  programs/registry/program/Cargo.toml \
-  programs/registry/program/src/lib.rs \
-  programs/registry/guest/Cargo.toml \
-  programs/registry/guest/Cargo.lock \
-  programs/registry/guest/src/bin/registry.rs
-do
+cp "$ROOT/Cargo.toml" "$SRC_REPO/Cargo.toml"
+cp "$ROOT/Cargo.lock" "$SRC_REPO/Cargo.lock"
+while IFS= read -r -d '' src_file; do
+  rel="${src_file#"$ROOT"/}"
   mkdir -p "$SRC_REPO/$(dirname "$rel")"
-  cp "$ROOT/$rel" "$SRC_REPO/$rel"
-done
+  cp "$src_file" "$SRC_REPO/$rel"
+done < <(find "$ROOT/programs/registry/core" "$ROOT/programs/registry/program" "$ROOT/programs/registry/guest" -type f ! -path '*/target/*' -print0)
 git -C "$SRC_REPO" init -q
 git -C "$SRC_REPO" config user.email "demo@example.com"
 git -C "$SRC_REPO" config user.name "Demo Evaluator"
@@ -188,7 +177,7 @@ step "7. Resolve via CLI and SDK example"
 cargo run -p lez-registry-sdk --example resolve -j "$JOBS" -- "$REG_ID"
 
 step "8. Graceful degradation when storage is unreachable"
-DEGRADED_OUT="$("$CLI" --storage-url "http://127.0.0.1:1" --verified-store "$VERIFIED_STORE" get "$REG_ID")"
+DEGRADED_OUT="$(env -u LEZ_STORAGE_DIR "$CLI" --storage-url "http://127.0.0.1:1" --verified-store "$VERIFIED_STORE" get "$REG_ID")"
 echo "$DEGRADED_OUT"
 echo "$DEGRADED_OUT" | grep -q "IDL:      unavailable" || {
   echo "ERROR: expected 'IDL:      unavailable' in degraded output" >&2

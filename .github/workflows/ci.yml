@@ -162,6 +162,8 @@ jobs:
 
       - name: Run standalone E2E suite
         working-directory: lez-registry
+        env:
+          LEZ_E2E_STORAGE: docker
         run: |
           export PATH="$HOME/.local/bin:$HOME/.risc0/bin:$HOME/.cargo/bin:$PATH"
           cargo test -p lez-registry-e2e -- --ignored --nocapture

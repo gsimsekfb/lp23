@@ -61,8 +61,12 @@ pub fn epoch_ms_to_yyyy_mm(ms: u64) -> String {
 }
 
 fn has_source_claim(entry: &Entry) -> bool {
-    !entry.fields.code_cid.trim().is_empty()
-        || (!entry.fields.source_url.trim().is_empty() && !entry.fields.commit.trim().is_empty())
+    let has_src = !entry.fields.code_cid.trim().is_empty()
+        || (!entry.fields.source_url.trim().is_empty() && !entry.fields.commit.trim().is_empty());
+    has_src
+        && !entry.fields.build.docker_tag.trim().is_empty()
+        && !entry.fields.build.manifest_path.trim().is_empty()
+        && !entry.fields.build.bin_name.trim().is_empty()
 }
 
 fn is_locally_verified(entry: &Entry, ctx: &VerifiedContext) -> bool {
@@ -70,7 +74,11 @@ fn is_locally_verified(entry: &Entry, ctx: &VerifiedContext) -> bool {
         return false;
     };
     let key = VerifiedStore::key_for(entry.program_id, &hdr.image_id);
-    ctx.store.contains_key(&key)
+    let Some(rec) = ctx.store.get(&key) else {
+        return false;
+    };
+    rec.entry_author == entry.author.to_string()
+        && rec.entry_kind == crate::output::kind_str(entry.kind)
 }
 
 #[derive(Default)]
@@ -307,6 +315,13 @@ mod tests {
         }
 
         let ctx = VerifiedContext { headers, store };
+        let mut incomplete_build = make_entry(3, 3, Kind::Deployer, dec, "", "src3", [0; 32]);
+        incomplete_build.fields.build.bin_name.clear();
+        let mut all_entries = entries.clone();
+        all_entries.push(incomplete_build);
+        let stats_incomplete = compute_stats(&all_entries, Some(&ctx), false);
+        assert_eq!(stats_incomplete.with_source_claim, 2);
+
         let stats = compute_stats(&entries, Some(&ctx), true);
         assert_eq!(stats.total_entries, 3);
         assert_eq!(stats.deployer_entries, 2);
@@ -317,7 +332,7 @@ mod tests {
         assert_eq!(stats.with_source_claim, 2);
         assert_eq!(stats.deployed_programs, Some(2));
         assert_eq!(stats.claimed_image_id_matches_header, Some(2));
-        assert_eq!(stats.locally_verified_entries, Some(2));
+        assert_eq!(stats.locally_verified_entries, Some(1));
 
         let buckets = stats.by_month.unwrap();
         assert_eq!(buckets.len(), 2);
@@ -328,6 +343,6 @@ mod tests {
         assert_eq!(buckets[1].total, 2);
         assert_eq!(buckets[1].deployer, 1);
         assert_eq!(buckets[1].third_party, 1);
-        assert_eq!(buckets[1].locally_verified, Some(1));
+        assert_eq!(buckets[1].locally_verified, Some(0));
     }
 }

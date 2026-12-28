@@ -7,7 +7,9 @@ pub mod stats;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    parser::ValueSource, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum,
+};
 use lez_registry_sdk::{LocalDir, LogosStorageRest, SdkError, StorageClient};
 use thiserror::Error;
 
@@ -41,6 +43,10 @@ pub enum CliError {
     #[error("entry not found")]
     GetNotFound,
 
+    /// An unauthorised transaction unexpectedly succeeded (or lacked a receipt to prove revert).
+    #[error("{0}")]
+    UnexpectedAcceptance(String),
+
     #[error("{0}")]
     Usage(String),
 
@@ -67,7 +73,11 @@ impl CliError {
                 | SdkError::EntryNotFound(_)
                 | SdkError::ProgramNotDeployed(_),
             ) => exit_code::REFUSED,
-            Self::Usage(_) | Self::Sdk(_) | Self::Io(_) | Self::Json(_) => exit_code::ERROR,
+            Self::Usage(_)
+            | Self::UnexpectedAcceptance(_)
+            | Self::Sdk(_)
+            | Self::Io(_)
+            | Self::Json(_) => exit_code::ERROR,
         }
     }
 
@@ -96,6 +106,25 @@ pub enum CliStorage {
 }
 
 impl CliStorage {
+    /// Constructs a storage backend from explicit CLI flags / env vars.
+    ///
+    /// An explicit `--storage-url` CLI flag overrides `LEZ_STORAGE_DIR` from the environment;
+    /// passing both `--storage-url` and `--storage-dir` on the command line is a usage error.
+    pub fn from_cli(cli: &Cli) -> Result<Self, CliError> {
+        if cli.storage_url_explicit && cli.storage_dir_explicit {
+            return Err(CliError::Usage(
+                "--storage-url and --storage-dir cannot both be passed on the command line".into(),
+            ));
+        }
+        if cli.storage_url_explicit {
+            Ok(Self::Rest(LogosStorageRest::new(&cli.storage_url)?))
+        } else if let Some(ref dir) = cli.storage_dir {
+            Ok(Self::Local(LocalDir::new(dir)?))
+        } else {
+            Ok(Self::Rest(LogosStorageRest::new(&cli.storage_url)?))
+        }
+    }
+
     /// Constructs a storage backend: `LocalDir` when `storage_dir` is set, otherwise REST.
     pub fn from_config(
         storage_url: &str,
@@ -175,9 +204,17 @@ pub struct Cli {
     )]
     pub storage_url: String,
 
-    /// Local directory storage backend (overrides --storage-url; useful for offline tests).
+    /// Local directory storage backend (explicit --storage-url CLI flag overrides LEZ_STORAGE_DIR).
     #[arg(long, global = true, env = "LEZ_STORAGE_DIR")]
     pub storage_dir: Option<PathBuf>,
+
+    /// True when `--storage-url` was explicitly supplied on the command line.
+    #[arg(skip)]
+    pub storage_url_explicit: bool,
+
+    /// True when `--storage-dir` was explicitly supplied on the command line.
+    #[arg(skip)]
+    pub storage_dir_explicit: bool,
 
     /// Override path to the local verified.json store.
     #[arg(long, global = true, env = "LEZ_VERIFIED_STORE")]
@@ -253,7 +290,7 @@ pub struct RegisterArgs {
     pub idl_cid: Option<String>,
 
     /// Optional hex SHA-256 of the IDL (used with --idl-cid).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "idl")]
     pub idl_sha256: Option<String>,
 
     /// Path to source git repository directory or pre-built .tar.gz archive to upload.
@@ -358,7 +395,7 @@ pub struct UpdateArgs {
     pub idl_cid: Option<String>,
 
     /// Optional hex SHA-256 of the IDL (used with --idl-cid).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "idl")]
     pub idl_sha256: Option<String>,
 
     /// Path to a new source git repo directory or .tar.gz archive to upload.
@@ -504,6 +541,35 @@ pub struct StatsArgs {
 /// Executes a parsed [`Cli`] command.
 pub async fn run(cli: Cli) -> Result<(), CliError> {
     commands::dispatch(cli).await
+}
+
+impl Cli {
+    /// Parses CLI arguments while recording whether storage flags came from the command line.
+    #[must_use]
+    pub fn parse_cli() -> Self {
+        let mut matches = Self::command().get_matches();
+        let url_explicit = matches.value_source("storage_url") == Some(ValueSource::CommandLine);
+        let dir_explicit = matches.value_source("storage_dir") == Some(ValueSource::CommandLine);
+        let mut cli = Self::from_arg_matches_mut(&mut matches).unwrap_or_else(|e| e.exit());
+        cli.storage_url_explicit = url_explicit;
+        cli.storage_dir_explicit = dir_explicit;
+        cli
+    }
+
+    /// Parses CLI arguments from an iterator while recording explicit storage flags.
+    pub fn try_parse_cli_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let mut matches = Self::command().try_get_matches_from(itr)?;
+        let url_explicit = matches.value_source("storage_url") == Some(ValueSource::CommandLine);
+        let dir_explicit = matches.value_source("storage_dir") == Some(ValueSource::CommandLine);
+        let mut cli = Self::from_arg_matches_mut(&mut matches)?;
+        cli.storage_url_explicit = url_explicit;
+        cli.storage_dir_explicit = dir_explicit;
+        Ok(cli)
+    }
 }
 
 #[cfg(test)]
@@ -735,6 +801,10 @@ mod tests {
 
         assert_eq!(CliError::Usage("bad".into()).exit_code(), exit_code::ERROR);
         assert_eq!(
+            CliError::UnexpectedAcceptance("security".into()).exit_code(),
+            exit_code::ERROR
+        );
+        assert_eq!(
             CliError::Sdk(SdkError::Rpc("down".into())).exit_code(),
             exit_code::ERROR
         );
@@ -754,5 +824,79 @@ mod tests {
             CliError::Sdk(SdkError::Wallet("missing".into())).exit_code(),
             exit_code::ERROR
         );
+    }
+
+    #[test]
+    fn storage_flag_precedence_cli_url_overrides_env_dir() {
+        // Explicit --storage-url wins over simulated LEZ_STORAGE_DIR (storage_dir_explicit=false)
+        let mut cli = Cli::try_parse_cli_from([
+            "lez-registry",
+            "--storage-url",
+            "http://127.0.0.1:9999",
+            "verified",
+        ])
+        .unwrap();
+        assert!(cli.storage_url_explicit);
+        assert!(!cli.storage_dir_explicit);
+        let tmp = tempfile::tempdir().unwrap();
+        cli.storage_dir = Some(tmp.path().to_path_buf());
+        let backend = CliStorage::from_cli(&cli).unwrap();
+        assert!(matches!(backend, CliStorage::Rest(_)));
+
+        // Non-explicit storage_url + storage_dir (from env) selects LocalDir
+        let mut cli_env = Cli::try_parse_cli_from(["lez-registry", "verified"]).unwrap();
+        assert!(!cli_env.storage_url_explicit);
+        cli_env.storage_dir = Some(tmp.path().to_path_buf());
+        assert!(matches!(
+            CliStorage::from_cli(&cli_env).unwrap(),
+            CliStorage::Local(_)
+        ));
+
+        // Explicit --storage-url AND --storage-dir on CLI -> usage error
+        let cli_both = Cli::try_parse_cli_from([
+            "lez-registry",
+            "--storage-url",
+            "http://127.0.0.1:9999",
+            "--storage-dir",
+            tmp.path().to_str().unwrap(),
+            "verified",
+        ])
+        .unwrap();
+        assert!(cli_both.storage_url_explicit && cli_both.storage_dir_explicit);
+        assert!(matches!(
+            CliStorage::from_cli(&cli_both),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn parse_rejects_idl_and_idl_sha256_together() {
+        assert!(Cli::try_parse_cli_from([
+            "lez-registry",
+            "register",
+            "--program",
+            "p",
+            "--name",
+            "n",
+            "--version",
+            "0.1.0",
+            "--idl",
+            "idl.json",
+            "--idl-sha256",
+            "00",
+        ])
+        .is_err());
+
+        assert!(Cli::try_parse_cli_from([
+            "lez-registry",
+            "update",
+            "--program",
+            "p",
+            "--idl",
+            "idl.json",
+            "--idl-sha256",
+            "00",
+        ])
+        .is_err());
     }
 }

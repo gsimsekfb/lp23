@@ -142,7 +142,9 @@ fn run_cli(
     args: &[&str],
 ) -> Output {
     let mut cmd = Command::new(cli_bin);
-    cmd.env("LEE_WALLET_HOME_DIR", wallet_home)
+    cmd.env_remove("LEZ_STORAGE_DIR")
+        .env_remove("LOGOS_STORAGE_URL")
+        .env("LEE_WALLET_HOME_DIR", wallet_home)
         .env("LEE_WALLET_PASSWORD", "")
         .args(["--registry", registry_id, "--sequencer-url", seq_url])
         .args(storage_args)
@@ -155,30 +157,39 @@ fn parse_stdout_json(out: &Output) -> Value {
     serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON stdout ({e}):\n{s}"))
 }
 
+fn copy_dir_excluding_target(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == "target" {
+            continue;
+        }
+        let target = dst.join(name);
+        if path.is_dir() {
+            copy_dir_excluding_target(&path, &target);
+        } else {
+            std::fs::copy(&path, &target)
+                .unwrap_or_else(|e| panic!("copy {}: {e}", path.display()));
+        }
+    }
+}
+
 fn prepare_source_snapshot(dest: &Path) -> String {
     let root = workspace_root();
-    let copy_files = [
-        "Cargo.toml",
-        "Cargo.lock",
-        "programs/registry/core/Cargo.toml",
-        "programs/registry/core/src/lib.rs",
-        "programs/registry/core/src/error.rs",
-        "programs/registry/core/src/limits.rs",
-        "programs/registry/core/src/seeds.rs",
-        "programs/registry/core/src/types.rs",
-        "programs/registry/program/Cargo.toml",
-        "programs/registry/program/src/lib.rs",
-        "programs/registry/guest/Cargo.toml",
-        "programs/registry/guest/Cargo.lock",
-        "programs/registry/guest/src/bin/registry.rs",
-    ];
-    for rel in copy_files {
-        let src = root.join(rel);
-        let dst = dest.join(rel);
-        if let Some(p) = dst.parent() {
-            std::fs::create_dir_all(p).unwrap();
-        }
+    std::fs::create_dir_all(dest).unwrap();
+    for root_file in ["Cargo.toml", "Cargo.lock"] {
+        let src = root.join(root_file);
+        let dst = dest.join(root_file);
         std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy {}: {e}", src.display()));
+    }
+    for sub in [
+        "programs/registry/core",
+        "programs/registry/program",
+        "programs/registry/guest",
+    ] {
+        copy_dir_excluding_target(&root.join(sub), &dest.join(sub));
     }
     let git = |args: &[&str]| {
         run_checked(
@@ -223,6 +234,8 @@ async fn resolve_storage(tmp_dir: &Path) -> StorageBackend {
         return StorageBackend::Local(dir);
     }
 
+    let storage_image =
+        std::env::var("LOGOS_STORAGE_IMAGE").unwrap_or_else(|_| STORAGE_IMAGE.to_owned());
     let port = pick_free_port();
     let cname = format!("lez-e2e-storage-{}-{port}", std::process::id());
     let started = Command::new("docker")
@@ -234,7 +247,7 @@ async fn resolve_storage(tmp_dir: &Path) -> StorageBackend {
             &cname,
             "-p",
             &format!("127.0.0.1:{port}:8080"),
-            STORAGE_IMAGE,
+            &storage_image,
             "storage",
             "--api-bindaddr=0.0.0.0",
             "--api-port=8080",
@@ -393,10 +406,30 @@ async fn run_e2e_assertions<S: StorageClient>(
         build_register_mentions(registry_id, unauth_prog, unauth_prog, next_slot, false);
     let unauth_payload =
         encode_register(unauth_prog, next_slot, ts, initial_fields.clone()).unwrap();
-    wallet
+    let unauth_err = wallet
         .send_pub_tx_paid_by(unauth_mentions, 0, unauth_payload, Some(fee_payer))
         .await
         .expect_err("SDK unauthorised deployer registration must be refused");
+    assert!(
+        matches!(unauth_err, wallet::ExecutionFailureKind::SimulatedRevert(_)),
+        "expected SimulatedRevert for unauthorised deployer register, got: {unauth_err:#}"
+    );
+
+    // Duplicate deployer entry registration must be rejected in simulation.
+    let dup_slot = client.find_next_empty_slot().await.unwrap();
+    let dup_ts = client.current_timestamp_ms().await.unwrap();
+    let dup_mentions =
+        build_register_mentions(registry_id, registry_id, registry_id, dup_slot, true);
+    let dup_payload =
+        encode_register(registry_id, dup_slot, dup_ts, initial_fields.clone()).unwrap();
+    let dup_err = wallet
+        .send_pub_tx_paid_by(dup_mentions, 0, dup_payload, Some(fee_payer))
+        .await
+        .expect_err("duplicate deployer registration must be refused");
+    assert!(
+        matches!(dup_err, wallet::ExecutionFailureKind::SimulatedRevert(_)),
+        "expected SimulatedRevert for duplicate deployer register, got: {dup_err:#}"
+    );
 
     let cli_unauth = run_cli(
         cli_bin,
@@ -427,33 +460,38 @@ async fn run_e2e_assertions<S: StorageClient>(
         "expected refusal message in stderr: {unauth_stderr}"
     );
 
-    // 10. Third-party registration.
+    // 10. Third-party registration intentionally colliding with deployer's slot (tests slot-race retry).
     let mut tp_fields = initial_fields.clone();
     tp_fields.name = "registry-mirror".into();
     tp_fields.author_name = "Community Reviewer".into();
     tp_fields.tags = vec!["community".into()];
     let tp_receipt = client
-        .register(
+        .register_at_slot(
             wallet,
             registry_id,
             third_party_author,
             Some(fee_payer),
+            reg_receipt.slot,
             tp_fields,
         )
         .await
-        .expect("register third-party entry");
+        .expect("register third-party entry with slot-race retry");
     assert_eq!(tp_receipt.kind, Kind::ThirdParty);
+    assert!(
+        tp_receipt.retried_slot_race,
+        "expected slot-race retry when colliding with occupied slot"
+    );
+    assert!(tp_receipt.slot > reg_receipt.slot);
     print_fee_receipt(client.rpc(), "REGISTER_THIRD_PARTY", tp_receipt.tx_hash).await;
 
-    // 11. Author-only update: non-author / unauthorized deployer update refused, then deployer updates.
+    // 11. Author-only update: non-author / unauthorized deployer update refused (SDK + CLI), then deployer updates.
     let ts_bad = client.current_timestamp_ms().await.unwrap();
-    let bad_upd_mentions = build_update_mentions(registry_id, registry_id, third_party_author);
     let mut non_author_fields = initial_fields.clone();
     non_author_fields.version = "9.9.9".into();
     // Try updating a nonexistent entry under a different program ID via third_party_author -> refused.
     let bad_prog = AccountId::new([0x66; 32]);
     let bad_upd_payload = encode_update(bad_prog, ts_bad, non_author_fields.clone()).unwrap();
-    wallet
+    let missing_upd_err = wallet
         .send_pub_tx_paid_by(
             build_update_mentions(registry_id, bad_prog, third_party_author),
             0,
@@ -462,12 +500,19 @@ async fn run_e2e_assertions<S: StorageClient>(
         )
         .await
         .expect_err("nonexistent entry update must be refused");
+    assert!(
+        matches!(
+            missing_upd_err,
+            wallet::ExecutionFailureKind::SimulatedRevert(_)
+        ),
+        "expected SimulatedRevert for nonexistent entry update, got: {missing_upd_err:#}"
+    );
     // Also test unsigned deployer update targeting registry_id's deployer PDA.
     let mut unsigned_dep_mentions = build_update_mentions(registry_id, registry_id, registry_id);
     unsigned_dep_mentions[0].identity = wallet::AccountIdentity::PublicNoSign(registry_id);
     unsigned_dep_mentions[0].authorizes = false;
     let unsigned_dep_payload = encode_update(registry_id, ts_bad, non_author_fields).unwrap();
-    wallet
+    let unauth_upd_err = wallet
         .send_pub_tx_paid_by(
             unsigned_dep_mentions,
             0,
@@ -476,7 +521,40 @@ async fn run_e2e_assertions<S: StorageClient>(
         )
         .await
         .expect_err("unauthorised deployer update must be refused");
-    let _ = bad_upd_mentions;
+    assert!(
+        matches!(
+            unauth_upd_err,
+            wallet::ExecutionFailureKind::SimulatedRevert(_)
+        ),
+        "expected SimulatedRevert for unauthorised deployer update, got: {unauth_upd_err:#}"
+    );
+
+    let cli_unauth_upd = run_cli(
+        cli_bin,
+        wallet_home,
+        registry_str,
+        seq_url,
+        storage_args,
+        &[
+            "--json",
+            "update",
+            "--program",
+            registry_str,
+            "--deployer",
+            "--signer",
+            "acct2",
+            "--fee-payer",
+            "acct1",
+            "--version",
+            "9.9.9",
+        ],
+    );
+    assert_eq!(cli_unauth_upd.status.code(), Some(2));
+    let unauth_upd_stderr = String::from_utf8_lossy(&cli_unauth_upd.stderr);
+    assert!(
+        unauth_upd_stderr.contains("refused"),
+        "expected refusal message in stderr: {unauth_upd_stderr}"
+    );
 
     let mut updated_fields = initial_fields.clone();
     updated_fields.version = "0.1.1".into();
@@ -707,11 +785,15 @@ async fn e2e_full_lifecycle() {
         "spel program-info --verify",
     );
 
-    // 4. Open wallet backed by this sequencer URL.
-    std::env::set_var("LEE_WALLET_HOME_DIR", &wallet_home);
-    std::env::set_var("LEE_WALLET_PASSWORD", "");
-    let wallet = wallet::WalletCore::from_env_with_client(rpc.inner().clone())
-        .expect("open wallet with rpc client");
+    // 4. Open wallet backed by this sequencer URL without mutating process env.
+    let wallet = wallet::WalletCore::new_update_chain_with_client(
+        wallet_home.join("wallet_config.json"),
+        wallet_home.join("storage.json"),
+        None,
+        "",
+        rpc.inner().clone(),
+    )
+    .expect("open wallet with rpc client");
     let fee_payer = parse_account_id(ACCT1_ID).unwrap();
     let third_party_author = match wallet
         .storage()

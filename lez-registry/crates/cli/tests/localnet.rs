@@ -49,30 +49,39 @@ fn parse_stdout_json(out: &Output) -> Value {
     serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON stdout ({e}):\n{s}"))
 }
 
+fn copy_dir_excluding_target(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        let name = entry.file_name();
+        if name == "target" {
+            continue;
+        }
+        let target = dst.join(name);
+        if path.is_dir() {
+            copy_dir_excluding_target(&path, &target);
+        } else {
+            std::fs::copy(&path, &target)
+                .unwrap_or_else(|e| panic!("copy {}: {e}", path.display()));
+        }
+    }
+}
+
 fn prepare_temp_source_repo(dest: &Path) -> String {
     let lez_reg_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let copy_files = [
-        "Cargo.toml",
-        "Cargo.lock",
-        "programs/registry/core/Cargo.toml",
-        "programs/registry/core/src/lib.rs",
-        "programs/registry/core/src/error.rs",
-        "programs/registry/core/src/limits.rs",
-        "programs/registry/core/src/seeds.rs",
-        "programs/registry/core/src/types.rs",
-        "programs/registry/program/Cargo.toml",
-        "programs/registry/program/src/lib.rs",
-        "programs/registry/guest/Cargo.toml",
-        "programs/registry/guest/Cargo.lock",
-        "programs/registry/guest/src/bin/registry.rs",
-    ];
-    for rel in copy_files {
-        let src = lez_reg_root.join(rel);
-        let dst = dest.join(rel);
-        if let Some(p) = dst.parent() {
-            std::fs::create_dir_all(p).unwrap();
-        }
+    std::fs::create_dir_all(dest).unwrap();
+    for root_file in ["Cargo.toml", "Cargo.lock"] {
+        let src = lez_reg_root.join(root_file);
+        let dst = dest.join(root_file);
         std::fs::copy(&src, &dst).unwrap_or_else(|e| panic!("copy {}: {e}", src.display()));
+    }
+    for sub in [
+        "programs/registry/core",
+        "programs/registry/program",
+        "programs/registry/guest",
+    ] {
+        copy_dir_excluding_target(&lez_reg_root.join(sub), &dest.join(sub));
     }
 
     let git = |args: &[&str]| {
@@ -198,18 +207,21 @@ fn cli_localnet_full_lifecycle() {
     assert!(human_stdout.contains("IDL:      available"));
 
     // 3. Graceful degradation when storage is unreachable -> exit 0, metadata shown, IDL unavailable
-    let out_degraded = run_cli(
-        &[
+    let out_degraded = Command::new(CLI_BIN)
+        .env_remove("LEZ_STORAGE_DIR")
+        .args([
+            "--registry",
+            &registry_id,
+            "--sequencer-url",
+            &seq_url,
             "--json",
             "--storage-url",
             "http://127.0.0.1:1",
             "get",
             &registry_id,
-        ],
-        &registry_id,
-        &seq_url,
-        &[],
-    );
+        ])
+        .output()
+        .expect("spawn lez-registry CLI");
     assert_eq!(out_degraded.status.code(), Some(0));
     let degraded_json = parse_stdout_json(&out_degraded);
     assert_eq!(
@@ -448,7 +460,7 @@ fn cli_localnet_full_lifecycle() {
     assert_eq!(out_stats.status.code(), Some(0));
     let stats_json = parse_stdout_json(&out_stats);
     assert!(stats_json["total_entries"].as_u64().unwrap() >= 2);
-    assert!(stats_json["locally_verified_entries"].as_u64().unwrap() >= 1);
+    assert_eq!(stats_json["locally_verified_entries"].as_u64(), Some(1));
 
     let dt = DateTime::from_timestamp_millis(reg_ts_ms as i64).unwrap();
     let expected_month = format!("{:04}-{:02}", dt.year(), dt.month());

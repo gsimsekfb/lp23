@@ -26,7 +26,7 @@
 - lez-registry/docs/
 - lez-registry/scripts/demo.sh
 - lez-registry/scripts/localnet.sh
-- lez-registry/.github/workflows/
+- .github/workflows/
 - lez-registry/README.md
 
 **Stage 6: Testnet 0.4 launch = MVP release (≈2–3 days):**
