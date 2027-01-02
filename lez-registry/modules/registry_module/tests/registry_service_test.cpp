@@ -1,3 +1,5 @@
+// Unit tests covering `RegistryService` configuration, resolution, search, IDL fallback, and transaction flows.
+
 #include "registry_service.h"
 
 #include <atomic>

@@ -1,3 +1,5 @@
+// Declares `StorageSessionTracker` and result types for coordinating async `storage_module` uploads and downloads.
+
 #pragma once
 
 #include <chrono>

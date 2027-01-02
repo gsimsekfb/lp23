@@ -113,7 +113,7 @@ fn resolve_guest_bin() -> PathBuf {
         workspace_root().join("target/guest/riscv32im-risc0-zkvm-elf/docker/registry.bin");
     assert!(
         candidate.exists(),
-        "missing compiled guest binary at {} (run `./scripts/build-guest.sh` first)",
+        "missing compiled guest binary at {} (run `./scripts/build-registry-program.sh` first)",
         candidate.display()
     );
     candidate

@@ -1,3 +1,5 @@
+// Validates `registry_ffi` transaction plan JSON payloads and fee-payer constraints before submission.
+
 #include "registry_transaction.h"
 
 #include <algorithm>

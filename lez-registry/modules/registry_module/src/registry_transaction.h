@@ -1,3 +1,5 @@
+// Declares transaction plan parsing and fee-payer validation helpers for `lez_core` submissions.
+
 #pragma once
 
 #include <cstdint>

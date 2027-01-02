@@ -1,3 +1,5 @@
+//! Build script that generates the C ABI header (`registry_ffi.h`) into `OUT_DIR` via `cbindgen`.
+
 use std::path::PathBuf;
 
 fn main() {

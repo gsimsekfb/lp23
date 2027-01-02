@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Starts, stops, and checks a local standalone LEZ v0.4.1 sequencer, funded test wallet, and Logos Storage node.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

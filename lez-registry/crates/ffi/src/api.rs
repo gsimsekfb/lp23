@@ -1,3 +1,5 @@
+//! Pure-Rust JSON API implementing PDA derivation, account/header/clock decoding, IDL validation, entry search, and transaction planning for `registry_ffi`.
+
 use std::{fmt, str::FromStr};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};

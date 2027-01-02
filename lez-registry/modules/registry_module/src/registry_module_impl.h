@@ -1,3 +1,5 @@
+// Declares the `RegistryModuleImpl` Logos Core universal module interface for the LEZ Program Registry.
+
 #pragma once
 
 #include <memory>

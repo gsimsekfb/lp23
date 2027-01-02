@@ -1,3 +1,5 @@
+// Declares the backend-agnostic `RegistryService` and adapter interfaces implementing core registry operations.
+
 #pragma once
 
 #include <chrono>

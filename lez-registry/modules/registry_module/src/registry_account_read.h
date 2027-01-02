@@ -1,3 +1,5 @@
+// Declares JSON normalization helpers for public account responses returned by `lez_core`.
+
 #pragma once
 
 #include <string>

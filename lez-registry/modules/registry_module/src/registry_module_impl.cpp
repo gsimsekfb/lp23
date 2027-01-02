@@ -1,3 +1,5 @@
+// Bridges `RegistryModuleImpl` LIDL methods to `RegistryService` over `lez_core` and optional `storage_module`.
+
 #include "registry_module_impl.h"
 
 #include "registry_service.h"

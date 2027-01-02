@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+# Reproducibly builds the registry program (zkVM guest) binary in a pinned 
+# Docker container and optionally checks its ImageID against idl/registry.image-id.
+
 set -euo pipefail
 
 CHECK=0

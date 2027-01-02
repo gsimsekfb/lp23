@@ -8,7 +8,7 @@
 - lez-registry/programs/registry/guest/
 - lez-registry/idl/registry.json
 - lez-registry/spel.toml
-- lez-registry/scripts/build-guest.sh
+- lez-registry/scripts/build-registry-program.sh
 - lez-registry/scripts/check-idl.sh
 
 **Stage 2: SDK (Rust) (≈1 week):**

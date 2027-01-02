@@ -102,7 +102,7 @@ lez-registry/
   crates/ffi/                  # registry_ffi C ABI (cbindgen) for the module
   modules/registry_module/     # mkLogosModule, universal C++ module (deps: lez_core, storage_module)
   idl/registry.json            # spel generate-idl output (committed)
-  scripts/                     # build-guest.sh (pinned docker), demo.sh, deploy.sh, localnet.sh
+  scripts/                     # build-registry-program.sh (pinned docker), demo.sh, deploy.sh, localnet.sh
   tests/e2e/                   # against standalone sequencer
   docs/  DESIGN.md CYCLES.md SDK.md
   DEPLOYMENTS.md README.md LICENSE-MIT LICENSE-APACHE
@@ -221,7 +221,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --no-deps -j 4 -- -D warnings
 cargo test --workspace -j 4
 ./scripts/check-idl.sh
-./scripts/build-guest.sh --check
+./scripts/build-registry-program.sh --check
 cargo build -p lez-registry-cli -j 4 && cargo test -p lez-registry-e2e -j 4 -- --ignored --nocapture
 ./scripts/demo.sh --skip-build
 nix build --accept-flake-config --cores 4 --max-jobs 1 --no-link --print-out-paths .#lez-registry-module-tests

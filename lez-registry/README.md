@@ -24,7 +24,7 @@ lez-registry/
   modules/registry_module/     # lez_registry_module: Logos Core universal C++ module
   idl/registry.json            # SPEL v2 IDL (drift-checked via scripts/check-idl.sh)
   idl/registry.image-id        # Expected reproducible Docker build ImageID
-  scripts/                     # build-guest.sh, check-idl.sh, localnet.sh, demo.sh
+  scripts/                     # build-registry-program.sh, check-idl.sh, localnet.sh, demo.sh
   tests/e2e/                   # Self-contained E2E suite against standalone sequencer
   docs/                        # DESIGN.md, SDK.md, CYCLES.md
 ```
@@ -66,7 +66,7 @@ source /tmp/lez-registry-localnet/env.sh
 Build the guest (if not built yet), check the IDL, and deploy:
 
 ```bash
-./scripts/build-guest.sh --check
+./scripts/build-registry-program.sh --check
 ./scripts/check-idl.sh
 export LEZ_REGISTRY_PROGRAM_ID="$(spel deploy target/guest/riscv32im-risc0-zkvm-elf/docker/registry.bin --fee-payer "$LEZ_FEE_PAYER" --no-save | tail -n 1)"
 spel program-info "$LEZ_REGISTRY_PROGRAM_ID" --verify target/guest/riscv32im-risc0-zkvm-elf/docker/registry.bin
@@ -190,9 +190,9 @@ This repository sends **no telemetry or analytics**. The only network endpoints 
 cd lez-registry
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --no-deps -j 4 -- -D warnings
-cargo test --workspace -j 4                                # passes on a clean checkout (no Docker required)
+cargo test --workspace -j 4       # passes on a clean checkout (no Docker required)
 ./scripts/check-idl.sh
-./scripts/build-guest.sh --check                           # required before E2E
+./scripts/build-registry-program.sh --check  # required before E2E tests
 cargo build -p lez-registry-cli -j 4 && cargo test -p lez-registry-e2e -j 4 -- --ignored --nocapture
 ```
 

@@ -1,3 +1,5 @@
+// Implements thread-safe session tracking, chunk buffering, and fan-out waiting for `storage_module` events.
+
 #include "registry_storage_helper.h"
 
 #include <utility>

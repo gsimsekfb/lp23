@@ -1,3 +1,5 @@
+//! C-ABI and JSON-envelope FFI library exposing LEZ Program Registry codecs, PDA derivation, IDL validation, search, and transaction planning.
+
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod api;

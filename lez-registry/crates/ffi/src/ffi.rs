@@ -1,3 +1,5 @@
+//! Extern `"C"` FFI entrypoints wrapping `api` calls in panic-safe JSON envelopes and managing returned C string allocations.
+
 use std::{
     ffi::{c_char, CStr, CString},
     panic::{catch_unwind, AssertUnwindSafe},

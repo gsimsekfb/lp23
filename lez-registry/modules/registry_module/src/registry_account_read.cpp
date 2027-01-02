@@ -1,3 +1,5 @@
+// Validates and normalizes `lez_core::get_account_public` JSON payloads for `registry_ffi` decoding.
+
 #include "registry_account_read.h"
 
 #include <algorithm>

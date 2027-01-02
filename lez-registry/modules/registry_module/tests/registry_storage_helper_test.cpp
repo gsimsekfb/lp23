@@ -1,3 +1,4 @@
+// Unit tests for `StorageSessionTracker` concurrent chunk collection, fan-out, bounds, and cancellation.
 #include "registry_storage_helper.h"
 
 #include <chrono>

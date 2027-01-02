@@ -979,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires compiled guest binary (./scripts/build-guest.sh)"]
+    #[ignore = "requires compiled guest binary (./scripts/build-registry-program.sh)"]
     fn measure_cycles_register_and_update() {
         use lee_core::to_borsh_frame;
         use risc0_zkvm::{default_executor, ExecutorEnv};
@@ -990,7 +990,7 @@ mod tests {
             .join("../../../target/guest/riscv32im-risc0-zkvm-elf/docker/registry.bin");
         let bin = std::fs::read(&bin_path).unwrap_or_else(|e| {
             panic!(
-                "missing compiled guest ELF at {}: {e} (run ./scripts/build-guest.sh first)",
+                "missing compiled guest ELF at {}: {e} (run ./scripts/build-registry-program.sh first)",
                 bin_path.display()
             )
         });

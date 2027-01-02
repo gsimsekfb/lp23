@@ -59,7 +59,7 @@ Measured during `e2e_full_lifecycle` against standalone LEZ `v0.4.1` with an eph
 cd lez-registry
 
 # 1. Verify guest binary matches committed ImageID
-./scripts/build-guest.sh --check
+./scripts/build-registry-program.sh --check
 
 # 2. Run zkVM executor cycle counts
 cargo test -p registry_program measure_cycles_register_and_update -j 4 -- --ignored --nocapture

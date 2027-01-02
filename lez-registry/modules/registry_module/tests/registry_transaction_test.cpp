@@ -1,3 +1,4 @@
+// Unit tests for `registry_ffi` transaction plan parsing and fee-payer validation helpers.
 #include "registry_transaction.h"
 
 #include <string>

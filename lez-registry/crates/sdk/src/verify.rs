@@ -853,13 +853,13 @@ mod tests {
     use tar::Builder;
 
     #[test]
-    #[ignore = "requires compiled guest binary (./scripts/build-guest.sh)"]
+    #[ignore = "requires compiled guest binary (./scripts/build-registry-program.sh)"]
     fn compute_image_id_matches_stage1_guest_if_present() {
         let bin_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/guest/riscv32im-risc0-zkvm-elf/docker/registry.bin");
         assert!(
             bin_path.exists(),
-            "missing compiled guest binary at {} (run ./scripts/build-guest.sh first)",
+            "missing compiled guest binary at {} (run ./scripts/build-registry-program.sh first)",
             bin_path.display()
         );
         let expected = std::fs::read_to_string(

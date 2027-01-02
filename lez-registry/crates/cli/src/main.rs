@@ -1,3 +1,5 @@
+//! Binary entrypoint for the `lez-registry` CLI, handling execution, error formatting, and exit codes.
+
 use lez_registry_cli::{exit_code, output::ErrorJson, Cli};
 
 #[tokio::main]

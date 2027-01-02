@@ -1,3 +1,5 @@
+# Builds the unit test suite for `lez_registry_module` helper and service components linked against `registry_ffi`.
+
 cmake_minimum_required(VERSION 3.14)
 project(LezRegistryModuleTests LANGUAGES CXX)
 

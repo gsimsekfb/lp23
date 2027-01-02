@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+
+# Regenerates the SPEL IDL from registry_core (lez-registry/programs/registry/core) 
+# and verifies it matches the committed idl/registry.json.
+
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

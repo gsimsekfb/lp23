@@ -1,3 +1,5 @@
+// Unit tests for normalizing and validating `lez_core` public account JSON payloads.
+
 #include "registry_account_read.h"
 
 #include <string>

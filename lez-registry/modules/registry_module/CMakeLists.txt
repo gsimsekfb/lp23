@@ -1,3 +1,5 @@
+# Builds the universal Logos Core module plugin (`lez_registry_module`) linked against `registry_ffi`.
+
 cmake_minimum_required(VERSION 3.14)
 project(LezRegistryModulePlugin LANGUAGES CXX)
 

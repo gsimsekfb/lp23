@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+
+# Runs a self-contained end-to-end evaluator demo of the LEZ Program Registry against a fresh standalone localnet.
+
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -15,7 +18,7 @@ Usage: demo.sh [options]
 
 Runs an end-to-end evaluator demo on a fresh standalone localnet:
   1. Checks IDL drift (./scripts/check-idl.sh)
-  2. Builds (or checks) registry.bin against idl/registry.image-id
+  2. Builds (or checks) registry program registry.bin against idl/registry.image-id
   3. Builds lez-registry CLI
   4. Starts fresh standalone sequencer + Logos Storage (or LocalDir fallback)
   5. Deploys registry.bin and runs spel program-info --verify
@@ -101,14 +104,14 @@ step "2. Guest binary & ImageID check"
 if [ "$SKIP_BUILD" -eq 0 ] || [ ! -f "$BIN" ]; then
   require_cmd cargo-risczero
   require_cmd docker
-  CARGO_BUILD_JOBS="$JOBS" ./scripts/build-guest.sh --check
+  CARGO_BUILD_JOBS="$JOBS" ./scripts/build-registry-program.sh --check
 else
   ACTUAL_IMAGE_ID="$(spel program-id "$BIN" --format hex)"
   echo "Reusing $BIN"
   echo "ImageID:  $ACTUAL_IMAGE_ID"
   echo "Expected: $EXPECTED_IMAGE_ID"
   if [ "$ACTUAL_IMAGE_ID" != "$EXPECTED_IMAGE_ID" ]; then
-    echo "ERROR: ImageID mismatch! Run ./scripts/build-guest.sh to rebuild." >&2
+    echo "ERROR: ImageID mismatch! Run ./scripts/build-registry-program.sh to rebuild." >&2
     exit 1
   fi
 fi

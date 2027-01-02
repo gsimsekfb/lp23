@@ -1,3 +1,5 @@
+// Implements `RegistryService` configuration, resolution, discovery, IDL storage I/O, and transaction submission via `registry_ffi`.
+
 #include "registry_service.h"
 
 #include "registry_account_read.h"
