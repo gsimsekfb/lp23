@@ -1,4 +1,5 @@
 [programs.registry]
+address = "HiAfyMrP5DmYvXrxwcRBKQ374xwH84SRWdRmuiw5aPCF"
 idl    = "idl/registry.json"
 binary = "target/guest/riscv32im-risc0-zkvm-elf/docker/registry.bin"
 core   = "programs/registry/core"
